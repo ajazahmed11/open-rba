@@ -12,7 +12,7 @@ import os
 import logging
 from collections import deque
 from pathlib import Path
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Optional, Tuple, Iterator
 
 try:
     from dotenv import load_dotenv
@@ -23,6 +23,90 @@ except ImportError:
 from src.ingestion.database import AlertDatabase, NormalizedAlert
 
 logger = logging.getLogger(__name__)
+
+
+def _clean_field(value: Any) -> Optional[str]:
+    """Returns stripped string value or None for empty/placeholder decoder tokens."""
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text or text in ("-", "N/A", "null", "None"):
+        return None
+    return text
+
+
+def extract_fim_metadata(raw_payload: Optional[Any]) -> Dict[str, Optional[str]]:
+    """Extracts syscheck path and event metadata from a raw alert dict or JSON string."""
+    obj: Optional[Dict[str, Any]] = None
+    if isinstance(raw_payload, dict):
+        obj = raw_payload
+    elif isinstance(raw_payload, str) and raw_payload.strip():
+        try:
+            parsed = json.loads(raw_payload)
+            if isinstance(parsed, dict):
+                obj = parsed
+        except Exception:
+            return {"path": None, "event": None}
+    if not obj:
+        return {"path": None, "event": None}
+    syscheck = obj.get("syscheck")
+    if not isinstance(syscheck, dict):
+        return {"path": None, "event": None}
+    return {
+        "path": _clean_field(syscheck.get("path")),
+        "event": _clean_field(syscheck.get("event")),
+    }
+
+
+def _iter_json_array_items(path: Path, chunk_size: int = 65536) -> Iterator[Any]:
+    """Incrementally yields items from a top-level JSON array without reading the full file."""
+    decoder = json.JSONDecoder()
+    buf = ""
+    started = False
+    eof = False
+
+    with open(path, "r", encoding="utf-8") as f:
+        while True:
+            if not eof and len(buf) < chunk_size:
+                chunk = f.read(chunk_size)
+                if chunk:
+                    buf += chunk
+                else:
+                    eof = True
+
+            buf = buf.lstrip()
+            if not buf:
+                if eof:
+                    break
+                continue
+
+            if not started:
+                if buf[0] != "[":
+                    raise json.JSONDecodeError("Expected JSON array start", buf, 0)
+                buf = buf[1:]
+                started = True
+                continue
+
+            if buf[0] == "]":
+                break
+            if buf[0] == ",":
+                buf = buf[1:]
+                continue
+
+            while True:
+                try:
+                    item, end_idx = decoder.raw_decode(buf)
+                    yield item
+                    buf = buf[end_idx:]
+                    break
+                except json.JSONDecodeError:
+                    if eof:
+                        raise
+                    chunk = f.read(chunk_size)
+                    if not chunk:
+                        eof = True
+                    else:
+                        buf += chunk
 
 
 def normalize_wazuh_alert(raw: Dict[str, Any]) -> Optional[NormalizedAlert]:
@@ -57,10 +141,36 @@ def normalize_wazuh_alert(raw: Dict[str, Any]) -> Optional[NormalizedAlert]:
         data_block = raw.get("data")
         if not isinstance(data_block, dict):
             data_block = {}
-        src_ip = data_block.get("srcip") or data_block.get("src_ip")
-        dst_ip = data_block.get("dstip") or data_block.get("dst_ip")
-        user = data_block.get("dstuser") or data_block.get("srcuser") or data_block.get("user")
-        process = data_block.get("process") or raw.get("program_name")
+
+        # Extract Windows Event Log fallback fields (data.win.eventdata.*)
+        win_eventdata: Dict[str, Any] = {}
+        win_block = data_block.get("win")
+        if isinstance(win_block, dict) and isinstance(win_block.get("eventdata"), dict):
+            win_eventdata = win_block["eventdata"]
+
+        src_ip = (
+            _clean_field(data_block.get("srcip"))
+            or _clean_field(data_block.get("src_ip"))
+            or _clean_field(win_eventdata.get("ipAddress"))
+            or _clean_field(win_eventdata.get("sourceIp"))
+        )
+        dst_ip = (
+            _clean_field(data_block.get("dstip"))
+            or _clean_field(data_block.get("dst_ip"))
+            or _clean_field(win_eventdata.get("destinationIp"))
+        )
+        user = (
+            _clean_field(data_block.get("dstuser"))
+            or _clean_field(data_block.get("srcuser"))
+            or _clean_field(data_block.get("user"))
+            or _clean_field(win_eventdata.get("targetUserName"))
+            or _clean_field(win_eventdata.get("subjectUserName"))
+        )
+        process = (
+            _clean_field(data_block.get("process"))
+            or _clean_field(win_eventdata.get("image"))
+            or _clean_field(raw.get("program_name"))
+        )
         full_log = raw.get("full_log")
 
         # Extract MITRE ATT&CK technique IDs and tactic names
@@ -120,11 +230,13 @@ class WazuhClient:
 
     def __init__(self, db_path: str = "data/alerts.db"):
         self.db = AlertDatabase(db_path)
+        self.last_dead_letter_count: int = 0
 
     def ingest_from_file(self, file_path: str, limit: Optional[int] = None) -> int:
         """Reads a JSONL or JSON array file (such as alerts.json) and inserts normalized rows.
         When limit is specified, reads the most recent N lines/objects (tailing the file).
         Duplicates are skipped via content_hash deduplication."""
+        self.last_dead_letter_count = 0
         path = Path(file_path)
         if not path.exists():
             raise FileNotFoundError(f"Alerts file not found: {file_path}")
@@ -133,6 +245,8 @@ class WazuhClient:
             return 0
 
         alerts: List[NormalizedAlert] = []
+        dead_letters: List[Tuple[str, str]] = []
+
         # Peek first non-whitespace char without buffering multi-GB JSONL files
         first_char = ""
         with open(path, "r", encoding="utf-8") as f:
@@ -147,30 +261,33 @@ class WazuhClient:
         if not first_char:
             return 0
 
-        # Handle standard JSON array format: [ {...}, {...} ]
+        # Handle standard JSON array format incrementally: [ {...}, {...} ]
         if first_char == "[":
-            with open(path, "r", encoding="utf-8") as f:
-                content = f.read().strip()
             try:
-                data_list = json.loads(content)
-                if isinstance(data_list, list):
-                    if limit is not None:
-                        data_list = data_list[-limit:]
-                    for item in data_list:
-                        if isinstance(item, dict):
-                            norm = normalize_wazuh_alert(item)
-                            if norm:
-                                alerts.append(norm)
-                            else:
-                                self.db.record_dead_letter(
-                                    json.dumps(item, sort_keys=True),
-                                    "NormalizationError: Malformed schema or invalid timestamp/rule level"
-                                )
+                if limit is not None:
+                    items: List[Any] = list(deque(_iter_json_array_items(path), maxlen=limit))
+                else:
+                    items = list(_iter_json_array_items(path))
+                for item in items:
+                    if isinstance(item, dict):
+                        norm = normalize_wazuh_alert(item)
+                        if norm:
+                            alerts.append(norm)
                         else:
-                            self.db.record_dead_letter(str(item), "NormalizationError: Non-dict item in JSON array")
-                    return self.db.insert_batch(alerts)
+                            dead_letters.append((
+                                json.dumps(item, sort_keys=True),
+                                "NormalizationError: Malformed schema or invalid timestamp/rule level"
+                            ))
+                    else:
+                        dead_letters.append((str(item), "NormalizationError: Non-dict item in JSON array"))
+                if dead_letters:
+                    self.last_dead_letter_count = self.db.record_dead_letters_batch(dead_letters)
+                    logger.warning(f"Dead-lettered {self.last_dead_letter_count} malformed record(s) from {file_path}")
+                return self.db.insert_batch(alerts)
             except json.JSONDecodeError:
-                pass  # Fall through to line-by-line JSONL parser
+                alerts.clear()
+                dead_letters.clear()
+                # Fall through to line-by-line JSONL parser
 
         # Stream line-by-line JSONL format cleanly using bounded deque tail when limit is set
         with open(path, "r", encoding="utf-8") as f:
@@ -187,11 +304,14 @@ class WazuhClient:
                 if norm:
                     alerts.append(norm)
                 else:
-                    self.db.record_dead_letter(line, "NormalizationError: Malformed schema or non-numeric rule level")
+                    dead_letters.append((line, "NormalizationError: Malformed schema or non-numeric rule level"))
             except json.JSONDecodeError as e:
-                self.db.record_dead_letter(line, f"JSONDecodeError: {e}")
+                dead_letters.append((line, f"JSONDecodeError: {e}"))
                 continue
 
+        if dead_letters:
+            self.last_dead_letter_count = self.db.record_dead_letters_batch(dead_letters)
+            logger.warning(f"Dead-lettered {self.last_dead_letter_count} malformed record(s) from {file_path}")
         count = self.db.insert_batch(alerts)
         return count
 
@@ -244,10 +364,12 @@ class WazuhClient:
         else:
             query_filter = {"match_all": {}}
 
+        self.last_dead_letter_count = 0
         if limit is not None and limit <= 0:
             return 0
 
         alerts: List[NormalizedAlert] = []
+        dead_letters: List[Tuple[str, str]] = []
         max_ts = checkpoint
         total_fetched = 0
         search_after = None
@@ -298,15 +420,19 @@ class WazuhClient:
                                 max_ts = c_ts
                         except Exception:
                             pass
-                    self.db.record_dead_letter(
+                    dead_letters.append((
                         json.dumps(source, sort_keys=True),
                         "NormalizationError: Malformed indexer alert schema or timestamp"
-                    )
+                    ))
 
             total_fetched += len(hits)
             search_after = hits[-1].get("sort")
             if not search_after or len(hits) < batch_size:
                 break
+
+        if dead_letters:
+            self.last_dead_letter_count = self.db.record_dead_letters_batch(dead_letters)
+            logger.warning(f"Dead-lettered {self.last_dead_letter_count} malformed indexer alert(s)")
 
         # Advance checkpoint only after batch insert completes successfully
         inserted = self.db.insert_batch(alerts)
@@ -320,11 +446,12 @@ class WazuhClient:
         api_url: str = "https://localhost:55000",
         user: Optional[str] = None,
         password: Optional[str] = None,
-        verify_ssl: Optional[bool] = None
+        verify_ssl: Optional[bool] = None,
+        page_size: int = 500
     ) -> List[Dict[str, Any]]:
         """
-        Retrieves agent inventory metadata from Wazuh management API (:55000)
-        to assist in dynamic asset tier categorization.
+        Retrieves full agent inventory metadata from Wazuh management API (:55000)
+        using offset pagination to assist in dynamic asset tier categorization.
         """
         import urllib.request
         import ssl
@@ -364,20 +491,36 @@ class WazuhClient:
         if not jwt_token:
             raise ConnectionError("Wazuh API authentication succeeded but no JWT token returned")
 
-        # Fetch agents list
-        agents_url = f"{api_url.rstrip('/')}/agents?limit=500"
-        req_agents = urllib.request.Request(
-            agents_url,
-            method="GET",
-            headers={"Authorization": f"Bearer {jwt_token}"}
-        )
+        # Paginate through all agents using offset/limit
+        step = max(1, int(page_size))
+        offset = 0
+        all_agents: List[Dict[str, Any]] = []
 
-        try:
-            with urllib.request.urlopen(req_agents, context=ctx, timeout=15) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-                return data.get("data", {}).get("affected_items", [])
-        except Exception as e:
-            raise ConnectionError(f"Failed to fetch Wazuh agent inventory: {e}")
+        while True:
+            agents_url = f"{api_url.rstrip('/')}/agents?limit={step}&offset={offset}"
+            req_agents = urllib.request.Request(
+                agents_url,
+                method="GET",
+                headers={"Authorization": f"Bearer {jwt_token}"}
+            )
+
+            try:
+                with urllib.request.urlopen(req_agents, context=ctx, timeout=15) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+            except Exception as e:
+                raise ConnectionError(f"Failed to fetch Wazuh agent inventory: {e}")
+
+            payload = data.get("data", {})
+            items = payload.get("affected_items", [])
+            all_agents.extend(items)
+            total_items = payload.get("total_affected_items")
+            if not items or len(items) < step:
+                break
+            offset += len(items)
+            if isinstance(total_items, int) and offset >= total_items:
+                break
+
+        return all_agents
 
 
 def main():

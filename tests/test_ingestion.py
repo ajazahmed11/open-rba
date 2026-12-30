@@ -714,3 +714,82 @@ def test_ingest_from_file_limit_zero(tmp_path):
     assert client.db.count() == 0
 
 
+def test_normalize_windows_eventdata_and_fim_metadata():
+    """Windows event fields are extracted as fallback and syscheck metadata is parsed."""
+    from src.ingestion.wazuh_client import extract_fim_metadata
+
+    raw_win = {
+        "timestamp": "2026-10-05T10:00:00Z",
+        "rule": {"id": "60122", "level": 5, "description": "Logon failure"},
+        "agent": {"name": "dc01"},
+        "data": {
+            "win": {
+                "eventdata": {
+                    "ipAddress": "203.0.113.77",
+                    "targetUserName": "Administrator",
+                    "subjectUserName": "-",
+                    "image": "C:\\Windows\\System32\\lsass.exe"
+                }
+            }
+        }
+    }
+    norm = normalize_wazuh_alert(raw_win)
+    assert norm is not None
+    assert norm.src_ip == "203.0.113.77"
+    assert norm.user == "Administrator"
+    assert norm.process == "C:\\Windows\\System32\\lsass.exe"
+
+    fim_raw = {
+        "syscheck": {"path": "/etc/ssh/sshd_config", "event": "modified"}
+    }
+    assert extract_fim_metadata(json.dumps(fim_raw)) == {
+        "path": "/etc/ssh/sshd_config",
+        "event": "modified",
+    }
+    assert extract_fim_metadata("{}") == {"path": None, "event": None}
+
+
+def test_ingest_json_array_tail_limit_and_dead_letter_batch(tmp_path):
+    """JSON array streaming respects tail limit and records dead letters in batch count."""
+    sample_file = tmp_path / "array_tail.json"
+    data = [
+        {"timestamp": f"2026-10-05T10:00:0{i}Z", "rule": {"id": f"571{i}", "level": 5}, "agent": {"name": "web01"}}
+        for i in range(4)
+    ]
+    data.append({"timestamp": "bad-ts", "rule": {"id": "5719", "level": 5}, "agent": {"name": "web01"}})
+    sample_file.write_text(json.dumps(data), encoding="utf-8")
+
+    client = WazuhClient(str(tmp_path / "arr_tail.db"))
+    inserted = client.ingest_from_file(str(sample_file), limit=3)
+    assert inserted == 2
+    assert client.last_dead_letter_count == 1
+    assert {r["rule_id"] for r in client.db.fetch_all()} == {"5712", "5713"}
+
+
+def test_fetch_agent_inventory_paginates(tmp_path):
+    """fetch_agent_inventory paginates across offset pages until complete."""
+    client = WazuhClient(str(tmp_path / "page.db"))
+
+    token_resp = MagicMock()
+    token_resp.read.return_value = json.dumps({"data": {"token": "tok"}}).encode("utf-8")
+    token_resp.__enter__.return_value = token_resp
+
+    p1 = MagicMock()
+    p1.read.return_value = json.dumps({
+        "data": {"affected_items": [{"id": "001", "name": "a"}, {"id": "002", "name": "b"}], "total_affected_items": 3}
+    }).encode("utf-8")
+    p1.__enter__.return_value = p1
+
+    p2 = MagicMock()
+    p2.read.return_value = json.dumps({
+        "data": {"affected_items": [{"id": "003", "name": "c"}], "total_affected_items": 3}
+    }).encode("utf-8")
+    p2.__enter__.return_value = p2
+
+    with patch("urllib.request.urlopen", side_effect=[token_resp, p1, p2]) as mock_open:
+        agents = client.fetch_agent_inventory(user="wazuh-wui", password="pw", verify_ssl=False, page_size=2)
+        assert [a["name"] for a in agents] == ["a", "b", "c"]
+        assert "offset=0" in mock_open.call_args_list[1][0][0].full_url
+        assert "offset=2" in mock_open.call_args_list[2][0][0].full_url
+
+

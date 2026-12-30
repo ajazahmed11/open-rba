@@ -345,6 +345,20 @@ class AlertDatabase:
         except Exception as e:
             logger.warning(f"Failed to record dead-letter entry: {e}")
 
+    def record_dead_letters_batch(self, entries: List[tuple]) -> int:
+        """Batch inserts (raw_payload, error_reason) dead-letter rows in a single transaction."""
+        if not entries:
+            return 0
+        sql = "INSERT INTO dead_letter (raw_payload, error_reason) VALUES (?, ?)"
+        try:
+            with self._get_connection() as conn:
+                conn.executemany(sql, entries)
+                conn.commit()
+            return len(entries)
+        except Exception as e:
+            logger.warning(f"Failed to batch-record {len(entries)} dead-letter entries: {e}")
+            return 0
+
     def insert_alert(self, alert: NormalizedAlert) -> int:
         """Inserts a single normalized alert, skipping duplicates on content_hash.
         Returns the row ID (0 if skipped as duplicate)."""
