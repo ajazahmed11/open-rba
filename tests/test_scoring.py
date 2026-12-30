@@ -376,6 +376,91 @@ class TestRiskScoringEngineV2:
         assert ent_web.total_entity_risk < 100.0
         assert ent_db.total_entity_risk > ent_web.total_entity_risk
 
+    def test_v2_alert_volume_rarity_and_severity_gating(self, engine_v2):
+        """Collapsed high-volume rules must not look rare, and rare lvl-3 noise must not outrank lvl-8 events."""
+        cti = CTIReport("LOCAL", 0.0, 0.0, 0.0, 0.0, True, "local")
+        mapper = ATTACKMapper()
+        stub_cti = type("C", (), {"lookup_ip": lambda *a, **k: cti})()
+
+        noisy_db = CorrelatedIncident(
+            src_ip=None, agent_name="db01", technique_family="rule:19007",
+            alert_count=98, max_severity=7, first_seen="2026-12-30T07:00:00Z",
+            last_seen="2026-12-30T07:01:00Z", alert_ids=list(range(1, 99)),
+            mitre_techniques=[], rule_ids=["19007"],
+            representative_description="CIS Benchmark: Ensure gpgcheck is activated.",
+            representative_rule_id="19007",
+        )
+        noisy_web = CorrelatedIncident(
+            src_ip=None, agent_name="web01", technique_family="rule:19007",
+            alert_count=98, max_severity=7, first_seen="2026-12-30T07:00:00Z",
+            last_seen="2026-12-30T07:01:00Z", alert_ids=list(range(99, 197)),
+            mitre_techniques=[], rule_ids=["19007"],
+            representative_description="CIS Benchmark: Ensure gpgcheck is activated.",
+            representative_rule_id="19007",
+        )
+        rare_lvl3 = CorrelatedIncident(
+            src_ip=None, agent_name="db01", technique_family="rule:501",
+            alert_count=1, max_severity=3, first_seen="2026-12-30T07:02:00Z",
+            last_seen="2026-12-30T07:02:00Z", alert_ids=[200],
+            mitre_techniques=[], rule_ids=["501"],
+            representative_description="New wazuh agent connected.",
+            representative_rule_id="501",
+        )
+        rare_lvl8 = CorrelatedIncident(
+            src_ip=None, agent_name="db01", technique_family="rule:5901",
+            alert_count=1, max_severity=8, first_seen="2026-12-30T07:02:05Z",
+            last_seen="2026-12-30T07:02:05Z", alert_ids=[201],
+            mitre_techniques=[], rule_ids=["5901"],
+            representative_description="New group added to the system.",
+            representative_rule_id="5901",
+        )
+        scored = engine_v2.score_all([noisy_db, noisy_web, rare_lvl3, rare_lvl8], stub_cti, mapper)
+        by_rule = {(s.incident.agent_name, s.incident.representative_rule_id): s for s in scored}
+        assert by_rule[("db01", "19007")].score_breakdown["rarity"] < 0.1
+        assert by_rule[("db01", "501")].score_breakdown["rarity"] > 0.9
+        assert by_rule[("db01", "501")].score_breakdown["rarity_effective"] < by_rule[("db01", "5901")].score_breakdown["rarity_effective"]
+        assert by_rule[("db01", "5901")].incident_risk > by_rule[("db01", "501")].incident_risk
+
+    def test_v2_wazuh4_failed_auth_rules_consistent_and_arm_prior_failures(self, engine_v2):
+        """Wazuh 4.x brute-force rules (2502/5503/5551/5760/5763) all classify as failed_attempt and arm prior failures."""
+        cti = CTIReport("LOCAL", 0.0, 0.0, 0.0, 0.0, True, "local")
+        mapper = ATTACKMapper()
+        stub_cti = type("C", (), {"lookup_ip": lambda *a, **k: cti})()
+
+        incidents = []
+        for idx, (rid, desc) in enumerate([
+            ("2502", "syslog: User missed the password more than one time"),
+            ("5503", "PAM: User login failed."),
+            ("5551", "PAM: Multiple failed logins in a small period of time."),
+            ("5760", "sshd: authentication failed."),
+            ("5763", "sshd: brute force trying to get access to the system."),
+        ], start=1):
+            incidents.append(CorrelatedIncident(
+                src_ip="203.0.113.10", src_ips=["203.0.113.10"], agent_name="db01",
+                technique_family="T1110", alert_count=2, max_severity=10,
+                first_seen="2026-12-30T07:12:00Z", last_seen="2026-12-30T07:12:10Z",
+                alert_ids=[idx], mitre_techniques=["T1110"], rule_ids=[rid],
+                representative_description=desc, representative_rule_id=rid,
+            ))
+
+        login = CorrelatedIncident(
+            src_ip="203.0.113.10", src_ips=["203.0.113.10"], agent_name="db01",
+            technique_family="T1078", alert_count=1, max_severity=3,
+            first_seen="2026-12-30T07:13:00Z", last_seen="2026-12-30T07:13:00Z",
+            alert_ids=[99], mitre_techniques=["T1078"], rule_ids=["5715"],
+            representative_description="sshd: authentication success.", representative_rule_id="5715",
+        )
+        scored = engine_v2.score_all(incidents + [login], stub_cti, mapper)
+        by_rule = {s.incident.representative_rule_id: s for s in scored}
+        for rid in ("2502", "5503", "5551", "5760", "5763"):
+            assert by_rule[rid].score_breakdown["outcome"] == "failed_attempt"
+        assert by_rule["5715"].score_breakdown["outcome"] == "auth_success_after_failure"
+
+        # Single 2502 cluster alone (without 5712/5710) must still arm prior failure detection
+        solo_scored = engine_v2.score_all([incidents[0], login], stub_cti, mapper)
+        solo_login = next(s for s in solo_scored if s.incident.representative_rule_id == "5715")
+        assert solo_login.score_breakdown["outcome"] == "auth_success_after_failure"
+
     def test_v2_rule_550_sensitive_vs_corroborated_pkg_update(self, engine_v2):
         """Rule 550 on /etc/ssh/sshd_config must NOT be dampened; rule 550 beside 2902 is routine."""
         cti = CTIReport("LOCAL", 0.0, 0.0, 0.0, 0.0, True, "local")
