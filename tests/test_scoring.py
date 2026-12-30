@@ -5,10 +5,13 @@ and entity-centric aggregation with multi-stage attack depth bonuses.
 """
 
 import pytest
+from pathlib import Path
 from src.correlation.engine import CorrelatedIncident
 from src.enrichment.client import CTIReport, ThreatIntelClient
 from src.attck.mapper import ATTACKProfile, ATTACKMapper
 from src.scoring.engine import RiskScoringEngine, ScoredIncident, EntityIncident
+
+CONFIG_PATH = str(Path(__file__).parent.parent / "config" / "weights.yaml")
 
 
 def _make_sample_incident(
@@ -36,7 +39,7 @@ def _make_sample_incident(
 class TestRiskScoringEngine:
     @pytest.fixture
     def engine(self):
-        return RiskScoringEngine(config_path="config/weights.yaml", scoring_version="v1")
+        return RiskScoringEngine(config_path=CONFIG_PATH, scoring_version="v1")
 
     def test_weights_sum_to_one(self, engine):
         total = engine.w_sev + engine.w_cti + engine.w_kc
@@ -258,7 +261,7 @@ class TestRiskScoringEngine:
 class TestRiskScoringEngineV2:
     @pytest.fixture
     def engine_v2(self):
-        return RiskScoringEngine(config_path="config/weights.yaml", scoring_version="v2")
+        return RiskScoringEngine(config_path=CONFIG_PATH, scoring_version="v2")
 
     def test_v2_no_clean_ip_penalty(self, engine_v2):
         """A fresh unreported external IP (score=0) must not score lower than offline/unknown CTI."""
