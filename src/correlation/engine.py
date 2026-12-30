@@ -19,7 +19,15 @@ from datetime import datetime, timezone
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Any
 
+from src.ingestion.wazuh_client import extract_fim_metadata
+
 logger = logging.getLogger(__name__)
+
+# Techniques and rules eligible for cross-IP merging in target_aware mode.
+# Successful auth (T1078 / rule 5715) and active exploits (T1190, T1059) stay
+# separated by src_ip to prevent merging benign admin logins with attacker sessions.
+TARGET_AWARE_MERGE_FAMILIES = {"T1110", "T1046", "T1595", "T1590"}
+TARGET_AWARE_MERGE_RULES = {"5710", "5712", "5716", "5720", "31101", "31106", "100131"}
 
 
 # ---------------------------------------------------------------------------
@@ -58,14 +66,17 @@ def parse_timestamp(ts: Optional[str]) -> datetime:
 
 
 def extract_technique_family(mitre_techniques: List[str], rule_id: str) -> str:
-    """Extract the top-level MITRE ATT&CK technique for grouping.
+    """Extract a deterministic top-level MITRE ATT&CK technique for grouping.
 
-    T1110.001 → T1110  (strip sub-technique)
-    T1190     → T1190  (already top-level)
-    []        → rule:5710  (fallback when no MITRE annotation)
+    Sorts technique IDs first so differently ordered arrays cluster identically:
+    ["T1110", "T1078.001"] -> T1078
+    ["T1110.001"]          -> T1110
+    ["T1190"]              -> T1190
+    []                     -> rule:5710
     """
-    if mitre_techniques:
-        return mitre_techniques[0].split(".")[0]
+    cleaned = sorted({str(t).split(".")[0].strip().upper() for t in (mitre_techniques or []) if str(t).strip()})
+    if cleaned:
+        return cleaned[0]
     return f"rule:{rule_id}"
 
 
@@ -95,6 +106,7 @@ class CorrelatedIncident:
     mitre_tactic_names: List[str] = field(default_factory=list) # All observed tactic names
     src_ips: List[str] = field(default_factory=list) # All distinct source IPs in the cluster
     users: List[str] = field(default_factory=list)   # All distinct target usernames in the cluster
+    fim_paths: List[str] = field(default_factory=list) # Distinct syscheck file paths in the cluster
 
     @property
     def group_key(self) -> str:
@@ -111,18 +123,39 @@ def _make_group_key(alert: Dict[str, Any], mode: str = "source_ip") -> tuple:
     """Compute the correlation grouping key for an alert.
 
     Modes:
-      - source_ip (v1): (src_ip_or_LOCAL, agent_name, technique_family)
-      - target_aware (v2): collapses external multi-IP sprays/scans targeting the same
-        (agent_name, technique_family), while keeping LOCAL host events separate.
+      - source_ip (v1): (src_ip_or_LOCAL, agent_name, technique_family[, user_for_LOCAL])
+      - target_aware (v2): collapses external multi-IP sprays/recon targeting the same
+        (agent_name, technique_family), while keeping distinct external sources separate
+        for valid-account auth (T1078) and active exploits (T1190, T1059). LOCAL host
+        events are scoped by user so unrelated local accounts do not merge.
     """
     src = alert.get("src_ip") or "LOCAL"
     agent = alert.get("agent_name", "unknown")
+    rule_id = str(alert.get("rule_id", "0"))
     techniques = alert.get("mitre_tactics") or []
-    family = extract_technique_family(techniques, str(alert.get("rule_id", "0")))
+    family = extract_technique_family(techniques, rule_id)
+    if src == "LOCAL":
+        user_key = str(alert.get("user") or "").strip().lower()
+        return ("LOCAL", agent, family, user_key)
     if mode == "target_aware":
-        src_scope = "LOCAL" if src == "LOCAL" else "EXTERNAL"
-        return (src_scope, agent, family)
+        desc_lower = str(alert.get("rule_description") or "").lower()
+        is_auth_success = (
+            rule_id == "5715"
+            or "authentication success" in desc_lower
+            or "accepted password" in desc_lower
+            or "accepted publickey" in desc_lower
+        )
+        if not is_auth_success and (family in TARGET_AWARE_MERGE_FAMILIES or rule_id in TARGET_AWARE_MERGE_RULES):
+            return ("EXTERNAL", agent, family)
     return (src, agent, family)
+
+
+def _extract_fim_path(alert: Dict[str, Any]) -> Optional[str]:
+    """Extracts syscheck.path from alert dict or serialized raw_payload."""
+    if alert.get("fim_path"):
+        return str(alert["fim_path"]).strip() or None
+    meta = extract_fim_metadata(alert.get("raw_payload"))
+    return meta.get("path")
 
 
 def _new_cluster(alert: Dict[str, Any], ts: datetime, family: str) -> dict:
@@ -134,10 +167,12 @@ def _new_cluster(alert: Dict[str, Any], ts: datetime, family: str) -> dict:
     desc = alert.get("rule_description", "")
     src_ip = alert.get("src_ip")
     user = alert.get("user")
+    fim_path = _extract_fim_path(alert)
     return {
         "src_ip": src_ip,
         "src_ips": [src_ip] if src_ip else [],
         "users": [user] if user else [],
+        "fim_paths": [fim_path] if fim_path else [],
         "agent_name": alert.get("agent_name", "unknown"),
         "technique_family": family,
         "first_seen": alert.get("timestamp", ""),
@@ -168,6 +203,9 @@ def _extend_cluster(cluster: dict, alert: Dict[str, Any], ts: datetime) -> None:
     user = alert.get("user")
     if user and user not in cluster["users"]:
         cluster["users"].append(user)
+    fim_path = _extract_fim_path(alert)
+    if fim_path and fim_path not in cluster["fim_paths"]:
+        cluster["fim_paths"].append(fim_path)
 
     rule_level = int(alert.get("rule_level", 0))
     if rule_level > cluster["max_severity"]:
@@ -209,6 +247,7 @@ def _finalize_cluster(cluster: dict) -> CorrelatedIncident:
         mitre_tactic_names=cluster.get("mitre_tactic_names", []),
         src_ips=src_ips,
         users=cluster.get("users", []),
+        fim_paths=cluster.get("fim_paths", []),
     )
 
 
@@ -216,6 +255,7 @@ def correlate_alerts(
     alerts: List[Dict[str, Any]],
     window_seconds: int = 120,
     mode: str = "source_ip",
+    max_duration_seconds: Optional[int] = 1800,
 ) -> List[CorrelatedIncident]:
     """
     Temporal correlation engine.
@@ -282,11 +322,17 @@ def correlate_alerts(
         if key in active:
             cluster = active[key]
             gap = (ts - cluster["last_dt"]).total_seconds()
+            total_span = (ts - cluster["first_dt"]).total_seconds()
+            exceeds_max_duration = (
+                max_duration_seconds is not None
+                and max_duration_seconds > 0
+                and total_span > max_duration_seconds
+            )
 
-            if gap <= window_seconds:
+            if gap <= window_seconds and not exceeds_max_duration:
                 _extend_cluster(cluster, alert, ts)
             else:
-                # Gap exceeded — finalize old cluster, start fresh
+                # Gap or max cluster duration exceeded — finalize old cluster, start fresh
                 completed.append(_finalize_cluster(cluster))
                 active[key] = _new_cluster(alert, ts, family)
         else:

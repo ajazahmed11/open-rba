@@ -283,6 +283,60 @@ class TestCorrelateAlerts:
         assert merged[0].alert_count == 25
         assert len(merged[0].src_ips) == 25
 
+    def test_unsorted_techniques_produce_same_family(self):
+        """Differently ordered MITRE technique arrays must cluster identically."""
+        assert extract_technique_family(["T1110", "T1078.001"], "5712") == "T1078"
+        a1 = _alert(1, "2026-10-05T10:00:00.000Z", "5712", 10, "Auth", "web01",
+                    src_ip="203.0.113.10", mitre_tactics=["T1110", "T1078.001"])
+        a2 = _alert(2, "2026-10-05T10:00:05.000Z", "5712", 10, "Auth", "web01",
+                    src_ip="203.0.113.10", mitre_tactics=["T1078.001", "T1110"])
+        res = correlate_alerts([a1, a2], window_seconds=120)
+        assert len(res) == 1
+        assert res[0].alert_count == 2
+
+    def test_local_events_separate_by_user(self):
+        """LOCAL host events for different users on the same host do not merge."""
+        a1 = _alert(1, "2026-10-05T10:00:00.000Z", "100100", 12, "Sudoers modified", "web01",
+                    mitre_tactics=["T1548.003"])
+        a1["user"] = "alice"
+        a2 = _alert(2, "2026-10-05T10:00:05.000Z", "100100", 12, "Sudoers modified", "web01",
+                    mitre_tactics=["T1548.003"])
+        a2["user"] = "bob"
+        res = correlate_alerts([a1, a2], window_seconds=120, mode="target_aware")
+        assert len(res) == 2
+
+    def test_max_duration_caps_continuous_cluster(self):
+        """Alerts arriving within window_seconds split once max_duration_seconds is exceeded."""
+        alerts = [
+            _alert(i + 1, f"2026-10-05T10:{i:02d}:00.000Z", "5710", 5,
+                   "Slow scan", "web01", src_ip="203.0.113.5", mitre_tactics=["T1110.001"])
+            for i in range(10)  # 60s apart, spans 9 minutes (540s)
+        ]
+        res = correlate_alerts(alerts, window_seconds=120, max_duration_seconds=300)
+        assert len(res) == 2
+        assert res[0].alert_count == 6
+        assert res[1].alert_count == 4
+
+    def test_target_aware_keeps_t1078_sources_separate(self):
+        """Valid-account auth (T1078) from different external IPs must not merge in target_aware mode."""
+        admin_login = _alert(1, "2026-10-05T10:00:00.000Z", "5715", 3,
+                             "sshd: authentication success.", "web01",
+                             src_ip="198.51.100.5", mitre_tactics=["T1078"])
+        attacker_login = _alert(2, "2026-10-05T10:00:10.000Z", "5715", 8,
+                                "sshd: authentication success.", "web01",
+                                src_ip="203.0.113.99", mitre_tactics=["T1078"])
+        res = correlate_alerts([admin_login, attacker_login], window_seconds=120, mode="target_aware")
+        assert len(res) == 2
+        assert {r.src_ip for r in res} == {"198.51.100.5", "203.0.113.99"}
+
+    def test_correlate_extracts_fim_paths_from_raw_payload(self):
+        """CorrelatedIncident preserves syscheck.path from raw_payload JSON."""
+        import json
+        a = _alert(1, "2026-10-05T10:00:00.000Z", "550", 7, "Integrity checksum changed.", "web01")
+        a["raw_payload"] = json.dumps({"syscheck": {"path": "/etc/ssh/sshd_config", "event": "modified"}})
+        res = correlate_alerts([a])
+        assert res[0].fim_paths == ["/etc/ssh/sshd_config"]
+
 
 class TestFullSampleData:
     """Test against the actual 8-alert sample dataset structure."""
