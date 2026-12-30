@@ -10,7 +10,11 @@ temporal_decay:
 
 correlation:
   time_window_seconds: 120   # Window for grouping related alert bursts
-  mode: target_aware         # source_ip (v1) | target_aware (collapses rotating-IP sprays by target)
+  max_duration_seconds: 1800 # Maximum total span for a single session cluster
+  mode: target_aware         # source_ip (v1) | target_aware (collapses rotating-IP sprays/recon by target)
+
+cti:
+  allowlist: []              # Authorized scanner, jump host, or NAT IPs/CIDRs excluded from CTI boost
 
 assets:
   default_criticality: 1.0
@@ -32,9 +36,14 @@ scoring:
     outcome_fail_penalty: 0.65   # Confidence multiplier for failed-only / blocked attempts
     outcome_success_boost: 1.25  # Confidence multiplier for confirmed success or post-exploitation
     privileged_user_boost: 0.15  # Impact boost when privileged accounts are targeted/involved
-    entity_scale_k: 2.5          # Saturation scale for bounded [0, 100] entity risk: 100*(1 - exp(-R/k))
+    entity_scale_k: 2.5          # Saturation scale for bounded [0, 100) entity risk: 100*(1 - exp(-R/k))
     entity_lambda_days: 0.10     # Daily exponential decay across entity timeline
     entity_window_days: 30       # Rolling window W in days for entity risk aggregation
+    entity_repeat_decay: 0.45    # Geometric decay for repeated incidents in the same (tactic, rule) bucket
+    entity_repeat_cap: 3         # Max repeated incidents counted per (tactic, rule) bucket
+    entity_tactic_decay: 0.55    # Convergent geometric decay across distinct (tactic, rule) buckets
+    max_cti_ips_per_cluster: 25  # Max unique source IPs enriched per multi-IP cluster
+    fim_pkg_window_seconds: 120  # Window to correlate benign FIM rule 550 with package installs (2902/2903)
 
 sequences:
   - name: brute_force_to_compromise

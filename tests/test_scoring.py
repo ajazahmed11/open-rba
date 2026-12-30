@@ -344,3 +344,144 @@ class TestRiskScoringEngineV2:
             engine_v2.score_incident(close_b, cti, ATTACKProfile("T1548", "Privilege Escalation", "TA0004", 9, 0.9, False)),
         ])[0]
         assert ent_close.tactics_depth_bonus > 1.0
+
+    def test_v2_convergent_rollup_prevents_flood_outranking_critical_privesc(self, engine_v2):
+        """50 level-5 failed logins on web01 must NOT outrank 1 level-15 priv-esc on critical db01."""
+        cti = CTIReport("LOCAL", 0.0, 0.0, 0.0, 0.0, True, "local")
+        mapper = ATTACKMapper()
+        flood_incs = [
+            CorrelatedIncident(
+                src_ip=f"203.0.113.{i % 250 + 1}", agent_name="web01", technique_family="T1110",
+                alert_count=1, max_severity=5, first_seen=f"2026-10-05T10:{i % 60:02d}:00Z",
+                last_seen=f"2026-10-05T10:{i % 60:02d}:00Z", alert_ids=[i + 1],
+                mitre_techniques=["T1110.001"], rule_ids=["5710"],
+                representative_description="sshd: Attempt to login using a non-existent user",
+                representative_rule_id="5710",
+            )
+            for i in range(50)
+        ]
+        crit_inc = CorrelatedIncident(
+            src_ip=None, agent_name="db01", technique_family="T1548",
+            alert_count=1, max_severity=15, first_seen="2026-10-05T10:00:00Z",
+            last_seen="2026-10-05T10:00:00Z", alert_ids=[999],
+            mitre_techniques=["T1548.003"], rule_ids=["100100"],
+            representative_description="FIM: Sudoers file was modified",
+            representative_rule_id="100100",
+        )
+        stub_cti = type("C", (), {"lookup_ip": lambda *a, **k: cti})()
+        scored_web = engine_v2.score_all(flood_incs, stub_cti, mapper)
+        scored_db = engine_v2.score_all([crit_inc], stub_cti, mapper)
+        ent_web = engine_v2.aggregate_by_entity(scored_web)[0]
+        ent_db = engine_v2.aggregate_by_entity(scored_db)[0]
+        assert ent_web.total_entity_risk < 100.0
+        assert ent_db.total_entity_risk > ent_web.total_entity_risk
+
+    def test_v2_rule_550_sensitive_vs_corroborated_pkg_update(self, engine_v2):
+        """Rule 550 on /etc/ssh/sshd_config must NOT be dampened; rule 550 beside 2902 is routine."""
+        cti = CTIReport("LOCAL", 0.0, 0.0, 0.0, 0.0, True, "local")
+        mapper = ATTACKMapper()
+        stub_cti = type("C", (), {"lookup_ip": lambda *a, **k: cti})()
+
+        pkg = CorrelatedIncident(
+            src_ip=None, agent_name="web01", technique_family="rule:2902",
+            alert_count=1, max_severity=7, first_seen="2026-10-05T10:00:00Z",
+            last_seen="2026-10-05T10:00:00Z", alert_ids=[1], mitre_techniques=[],
+            rule_ids=["2902"], representative_description="New dpkg package installed.",
+            representative_rule_id="2902",
+        )
+        benign_fim = CorrelatedIncident(
+            src_ip=None, agent_name="web01", technique_family="rule:550",
+            alert_count=1, max_severity=7, first_seen="2026-10-05T10:00:10Z",
+            last_seen="2026-10-05T10:00:10Z", alert_ids=[2], mitre_techniques=[],
+            rule_ids=["550"], representative_description="Integrity checksum changed.",
+            representative_rule_id="550", fim_paths=["/usr/lib/libssl.so.3"],
+        )
+        evil_fim = CorrelatedIncident(
+            src_ip=None, agent_name="web01", technique_family="rule:550",
+            alert_count=1, max_severity=7, first_seen="2026-10-05T10:00:10Z",
+            last_seen="2026-10-05T10:00:10Z", alert_ids=[3], mitre_techniques=[],
+            rule_ids=["550"], representative_description="Integrity checksum changed.",
+            representative_rule_id="550", fim_paths=["/etc/ssh/sshd_config"],
+        )
+        uncorr_fim = CorrelatedIncident(
+            src_ip=None, agent_name="web01", technique_family="rule:550",
+            alert_count=1, max_severity=7, first_seen="2026-10-05T10:20:10Z",
+            last_seen="2026-10-05T10:20:10Z", alert_ids=[4], mitre_techniques=[],
+            rule_ids=["550"], representative_description="Integrity checksum changed.",
+            representative_rule_id="550", fim_paths=["/opt/app/config.ini"],
+        )
+
+        scored = engine_v2.score_all([pkg, benign_fim, evil_fim, uncorr_fim], stub_cti, mapper)
+        by_id = {s.incident.alert_ids[0]: s for s in scored}
+        assert by_id[2].score_breakdown["outcome"] == "routine_benign"
+        assert by_id[3].score_breakdown["outcome"] == "confirmed_compromise"
+        assert by_id[4].score_breakdown["outcome"] == "neutral"
+        assert by_id[3].incident_risk > by_id[4].incident_risk > by_id[2].incident_risk
+
+    def test_v2_auth_success_sees_spray_secondary_ips_and_window_excludes_stale_sequences(self, engine_v2):
+        """Auth success from a secondary IP in a multi-IP spray is escalated, and stale incidents (>30d) do not trigger sequence bonus."""
+        cti = CTIReport("LOCAL", 0.0, 0.0, 0.0, 0.0, True, "local")
+        mapper = ATTACKMapper()
+        stub_cti = type("C", (), {"lookup_ip": lambda *a, **k: cti})()
+
+        spray = CorrelatedIncident(
+            src_ip="203.0.113.1", src_ips=["203.0.113.1", "203.0.113.2", "203.0.113.3"],
+            agent_name="db01", technique_family="T1110", alert_count=3, max_severity=6,
+            first_seen="2026-10-05T10:00:00Z", last_seen="2026-10-05T10:00:20Z",
+            alert_ids=[1, 2, 3], mitre_techniques=["T1110.001"], rule_ids=["5710"],
+            representative_description="sshd: Attempt to login using a non-existent user",
+            representative_rule_id="5710",
+        )
+        login = CorrelatedIncident(
+            src_ip="203.0.113.3", src_ips=["203.0.113.3"],
+            agent_name="db01", technique_family="T1078", alert_count=1, max_severity=3,
+            first_seen="2026-10-05T10:01:00Z", last_seen="2026-10-05T10:01:00Z",
+            alert_ids=[4], mitre_techniques=["T1078"], rule_ids=["5715"],
+            representative_description="sshd: authentication success.",
+            representative_rule_id="5715",
+        )
+        scored = engine_v2.score_all([spray, login], stub_cti, mapper)
+        login_scored = next(s for s in scored if s.incident.alert_ids == [4])
+        assert login_scored.score_breakdown["outcome"] == "auth_success_after_failure"
+
+        # Old (>30d) incident outside entity window must not inflate sequence bonus
+        stale_recon = CorrelatedIncident(
+            src_ip=None, agent_name="web01", technique_family="T1595",
+            alert_count=1, max_severity=4, first_seen="2026-08-01T10:00:00Z",
+            last_seen="2026-08-01T10:00:00Z", alert_ids=[10], mitre_techniques=["T1595"],
+            rule_ids=["100"], representative_description="scan", representative_rule_id="100",
+        )
+        recent = CorrelatedIncident(
+            src_ip=None, agent_name="web01", technique_family="T1548",
+            alert_count=1, max_severity=12, first_seen="2026-10-05T10:00:00Z",
+            last_seen="2026-10-05T10:00:00Z", alert_ids=[11], mitre_techniques=["T1548"],
+            rule_ids=["100100"], representative_description="sudoers", representative_rule_id="100100",
+        )
+        ent = engine_v2.aggregate_by_entity(engine_v2.score_all([stale_recon, recent], stub_cti, mapper))[0]
+        assert ent.incident_count == 1
+        assert ent.tactics_depth_bonus == 1.0
+
+    def test_v2_cti_checks_beyond_five_ips_and_ignores_allowlist(self, engine_v2):
+        """_lookup_best_cti checks past 5 IPs and never treats allowlist/future_report as CTI boost."""
+        inc = CorrelatedIncident(
+            src_ip="203.0.113.1",
+            src_ips=[f"203.0.113.{i}" for i in range(1, 9)],
+            agent_name="web01", technique_family="T1110", alert_count=8, max_severity=6,
+            first_seen="2026-10-05T10:00:00Z", last_seen="2026-10-05T10:00:20Z",
+            alert_ids=list(range(1, 9)), mitre_techniques=["T1110"], rule_ids=["5710"],
+            representative_description="sshd: failed", representative_rule_id="5710",
+        )
+        reports = {
+            f"203.0.113.{i}": CTIReport(f"203.0.113.{i}", 0.0, 0.0, 0.0, 0.0, False, "abuseipdb")
+            for i in range(1, 9)
+        }
+        reports["203.0.113.8"] = CTIReport("203.0.113.8", 95.0, 0.95, 0.95, 0.0, False, "abuseipdb")
+        stub = type("C", (), {"lookup_ip": lambda self, ip, alert_timestamp=None: reports[ip]})()
+        best = engine_v2._lookup_best_cti(inc, stub)
+        assert best.ip == "203.0.113.8"
+        assert best.decayed_score == 0.95
+
+        future_cti = CTIReport("203.0.113.8", 95.0, 0.95, 0.0, -30.0, False, "future_report")
+        scored_future = engine_v2.score_incident(inc, future_cti, ATTACKProfile("T1110", "Credential Access", "TA0006", 8, 0.8, False))
+        assert scored_future.score_breakdown["cti_boost"] == 0.0
+        assert scored_future.score_breakdown["renormalized"] is True
