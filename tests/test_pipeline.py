@@ -91,3 +91,53 @@ def test_full_pipeline_v2_default(tmp_path):
     entities = results["entities"]
     assert 0.0 <= entities[0].total_entity_risk <= 100.0
     assert entities[0].agent_name == "web01"
+    assert results["stats"]["runtime_ms"] >= 0.0
+    assert results["stats"]["scoring_version"] == "v2"
+
+
+def test_pipeline_exports_and_explainability_table(tmp_path):
+    """Pipeline exports JSON/CSV and displays v2 explainability fields in verbose table."""
+    import json
+    import csv
+    from src.pipeline import export_results_json, export_results_csv, format_table
+
+    db_file = tmp_path / "export_test.db"
+    sample_file = Path(__file__).parent.parent / "data" / "sample_alerts.json"
+    weights_file = Path(__file__).parent.parent / "config" / "weights.yaml"
+
+    pipeline = OpenRBAPipeline(db_path=str(db_file), weights_config=str(weights_file), use_mock_cti=True)
+    results = pipeline.run(file_path=str(sample_file))
+
+    table = format_table(results, verbose=True)
+    assert "OUTCOME" in table
+    assert "signals:" in table
+    assert "Runtime / Peak RSS" in table
+
+    jpath = export_results_json(results, str(tmp_path / "out.json"))
+    data = json.loads(jpath.read_text(encoding="utf-8"))
+    assert data["incidents_count"] == 5
+    assert "stats" in data
+    assert data["scored_incidents"][0]["score_breakdown"]["version"] == "v2"
+
+    cpath = export_results_csv(results, str(tmp_path / "out.csv"))
+    with open(cpath, "r", encoding="utf-8") as f:
+        rows = list(csv.DictReader(f))
+    assert len(rows) == 5
+    assert rows[0]["outcome"] != ""
+    assert rows[0]["top_signals"] != ""
+
+
+def test_pipeline_agent_inventory_and_indexer_wiring(tmp_path):
+    """use_agent_inventory wires fetch_agent_inventory into register_agent_inventory."""
+    from unittest.mock import patch
+
+    db_file = tmp_path / "wired.db"
+    sample_file = Path(__file__).parent.parent / "data" / "sample_alerts.json"
+    weights_file = Path(__file__).parent.parent / "config" / "weights.yaml"
+
+    pipeline = OpenRBAPipeline(db_path=str(db_file), weights_config=str(weights_file), use_mock_cti=True)
+    with patch.object(pipeline.wazuh_client, "fetch_agent_inventory", return_value=[{"name": "new-db", "group": ["databases"]}]) as mock_inv:
+        results = pipeline.run(file_path=str(sample_file), use_agent_inventory=True)
+        assert mock_inv.call_count == 1
+        assert results["stats"]["agents_registered"] == 1
+        assert pipeline.scoring_engine.get_asset_context("new-db") == ("critical", 3.0)
