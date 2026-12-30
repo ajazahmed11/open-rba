@@ -5,7 +5,7 @@ Supports two explicit scoring versions via config (`scoring.version`):
   - v1 (baseline): Normalized severity + decayed CTI + kill-chain stage with
     dynamic CTI renormalization, asset multiplier, and log-damped entity rollup.
   - v2: Confidence x Impact separation, outcome signals (attempt vs. success),
-    corpus (rule_id, host) IDF rarity, upward-only capped CTI boost (no clean-IP
+    alert-volume corpus rule IDF rarity, upward-only capped CTI boost (no clean-IP
     penalty), timed ordered sequence chain rules, and bounded [0, 100] entity
     timeline rollup: 100 * (1 - exp(-R / k)).
 """
@@ -61,6 +61,18 @@ class EntityIncident:
 PRIVILEGED_USERS = {
     "root", "admin", "administrator", "postgres", "mysql",
     "sudo", "wheel", "system", "ubuntu", "sysadmin"
+}
+
+FAILED_AUTH_RULES = {
+    "2502",  # syslog: User missed the password more than one time
+    "5503",  # PAM: User login failed
+    "5551",  # PAM: Multiple failed logins in a small period of time
+    "5710",  # sshd: Attempt to login using a non-existent user
+    "5712",  # sshd: brute force trying to get access (non-existent user)
+    "5716",  # sshd: authentication failed (legacy)
+    "5720",  # sshd: multiple authentication failures (legacy)
+    "5760",  # sshd: authentication failed (Wazuh 4.x)
+    "5763",  # sshd: brute force trying to get access (Wazuh 4.x)
 }
 
 DEFAULT_SEQUENCES = [
@@ -304,28 +316,41 @@ class RiskScoringEngine:
             return "routine_auth", 0.65
 
         # Failed-only / brute-force attempts (not yet succeeded)
-        if rep_rule in ("5710", "5712") or re.search(r'\b(non-existent\s+user|failed\s+password|auth(entication)?\s+failed|invalid\s+user|attempt\s+to\s+login|brute\s*force)\b', desc):
+        if rep_rule in FAILED_AUTH_RULES or re.search(
+            r'\b(non-existent\s+user|failed\s+password|auth(entication)?\s+failed|invalid\s+user|attempt\s+to\s+login|brute\s*force|missed\s+the\s+password|multiple\s+failed\s+logins)\b',
+            desc,
+        ):
             return "failed_attempt", self.v2_outcome_fail_penalty
 
         return "neutral", 1.0
 
     def _compute_rarity_map_v2(self, incidents: List[CorrelatedIncident]) -> Dict[int, float]:
-        """Computes normalized corpus IDF rarity per (rule_id, agent_name) in [0.0, 1.0]."""
-        n = len(incidents)
-        if n <= 1:
+        """Computes normalized alert-volume corpus IDF rarity per representative rule_id in [0.0, 1.0].
+
+        Uses underlying raw alert counts (not collapsed incident counts) across all hosts so
+        high-volume fleet-wide rules (e.g., CIS/SCA checks) cannot appear falsely rare after
+        sliding-window correlation.
+        """
+        if len(incidents) <= 1:
             return {id(inc): 1.0 for inc in incidents}
 
-        pair_df: Counter = Counter()
+        rule_alert_df: Counter = Counter()
+        total_alerts = 0
         for inc in incidents:
-            rep_rule = getattr(inc, "representative_rule_id", None) or (inc.rule_ids[0] if inc.rule_ids else "0")
-            pair_df[(str(rep_rule), inc.agent_name)] += 1
+            rep_rule = str(getattr(inc, "representative_rule_id", None) or (inc.rule_ids[0] if inc.rule_ids else "0"))
+            cnt = max(1, int(getattr(inc, "alert_count", 1) or 1))
+            rule_alert_df[rep_rule] += cnt
+            total_alerts += cnt
 
-        max_idf = math.log((n + 1.0) / 1.5)
+        if total_alerts <= 1:
+            return {id(inc): 1.0 for inc in incidents}
+
+        max_idf = math.log((total_alerts + 1.0) / 1.5)
         rarity_map: Dict[int, float] = {}
         for inc in incidents:
-            rep_rule = getattr(inc, "representative_rule_id", None) or (inc.rule_ids[0] if inc.rule_ids else "0")
-            df = pair_df[(str(rep_rule), inc.agent_name)]
-            idf = math.log((n + 1.0) / (df + 0.5))
+            rep_rule = str(getattr(inc, "representative_rule_id", None) or (inc.rule_ids[0] if inc.rule_ids else "0"))
+            df = rule_alert_df[rep_rule]
+            idf = math.log((total_alerts + 1.0) / (df + 0.5))
             rarity_map[id(inc)] = max(0.0, min(1.0, idf / max_idf)) if max_idf > 0 else 1.0
         return rarity_map
 
@@ -437,7 +462,10 @@ class RiskScoringEngine:
         w_k = self.w_kc / w_sum
         w_r = eff_rarity_w / w_sum
 
-        conf_core = (w_s * s_norm) + (w_k * kc_norm) + (w_r * rarity_score)
+        # Gate rarity by normalized severity so rare low-level informational alerts
+        # (e.g., level-3 agent connect) cannot outrank higher-severity intrusions.
+        rarity_effective = rarity_score * s_norm
+        conf_core = (w_s * s_norm) + (w_k * kc_norm) + (w_r * rarity_effective)
         confidence = max(0.0, min(1.0, (conf_core * outcome_factor) + cti_boost))
 
         # Impact in [0, 1] from normalized asset tier + privileged-account flag
@@ -461,7 +489,7 @@ class RiskScoringEngine:
         signals = [
             ("severity_prior", round(w_s * s_norm, 3)),
             ("kill_chain_depth", round(w_k * kc_norm, 3)),
-            ("rarity_idf", round(w_r * rarity_score, 3)),
+            ("rarity_idf", round(w_r * rarity_effective, 3)),
             (f"outcome:{outcome_label}", round(outcome_factor, 2)),
             ("asset_impact", round(impact, 3)),
         ]
@@ -478,6 +506,7 @@ class RiskScoringEngine:
             "outcome": outcome_label,
             "outcome_factor": round(outcome_factor, 4),
             "rarity": round(rarity_score, 4),
+            "rarity_effective": round(rarity_effective, 4),
             "severity_norm": round(s_norm, 4),
             "kill_chain_norm": round(kc_norm, 4),
             "cti_decayed": round(cti_norm, 4),
@@ -562,7 +591,7 @@ class RiskScoringEngine:
                 except Exception:
                     continue
 
-                if inc.technique_family == "T1110" or "failed" in desc or "non-existent user" in desc or rep_rule in ("5710", "5712"):
+                if inc.technique_family == "T1110" or "failed" in desc or "non-existent user" in desc or rep_rule in FAILED_AUTH_RULES:
                     ips = getattr(inc, "src_ips", None) or ([inc.src_ip] if inc.src_ip else [])
                     for ip in ips:
                         if ip:
