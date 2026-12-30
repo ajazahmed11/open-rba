@@ -75,6 +75,25 @@ def first_true_rank(relevances: List[bool]) -> Optional[int]:
     return None
 
 
+def ndcg_at_k(relevances: List[bool], k: int) -> float:
+    """Computes binary Normalized Discounted Cumulative Gain at cutoff k."""
+    if not relevances or k <= 0:
+        return 0.0
+    top_k = relevances[:k]
+    dcg = sum((1.0 / math.log2(idx + 2)) for idx, rel in enumerate(top_k) if rel)
+    total_pos = min(k, sum(1 for r in relevances if r))
+    if total_pos == 0:
+        return 0.0
+    idcg = sum(1.0 / math.log2(idx + 2) for idx in range(total_pos))
+    return dcg / idcg if idcg > 0 else 0.0
+
+
+def mean_reciprocal_rank(relevances: List[bool]) -> float:
+    """Computes Reciprocal Rank (1 / rank of first positive, or 0.0 if none)."""
+    rank = first_true_rank(relevances)
+    return (1.0 / rank) if rank is not None else 0.0
+
+
 def bootstrap_ci(
     values: List[float],
     n_resamples: int = 1000,

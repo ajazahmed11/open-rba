@@ -128,3 +128,20 @@ class TestATTACKMapper:
         assert prof.primary_tactic == "Discovery"
         assert prof.stage_depth == 2
         assert prof.normalized_depth == 0.2
+
+    def test_command_and_control_tactic_case_insensitive(self, mapper):
+        # Previously .title() turned "Command and Control" into "Command And Control", missing TACTIC_STAGES
+        prof = mapper.evaluate_incident([], "custom c2 beacon", "9901", tactic_names=["Command and Control"])
+        assert prof.primary_tactic == "Command and Control"
+        assert prof.stage_depth == 8
+        assert prof.inferred is False
+
+        prof2 = mapper.evaluate_incident([], "custom c2 beacon", "9901", tactic_names=["command and control"])
+        assert prof2.primary_tactic == "Command and Control"
+        assert prof2.stage_depth == 8
+
+    def test_expanded_technique_map_entries(self, mapper):
+        assert mapper.evaluate_incident(["T1098"]).primary_tactic == "Persistence"
+        assert mapper.evaluate_incident(["T1105"]).primary_tactic == "Command and Control"
+        assert mapper.evaluate_incident(["T1558.003"]).primary_tactic == "Credential Access"
+        assert mapper.evaluate_incident(["T1041"]).primary_tactic == "Exfiltration"

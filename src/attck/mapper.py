@@ -52,30 +52,54 @@ TACTIC_IDS = {
     "Impact": "TA0040",
 }
 
+TACTIC_LOOKUP = {name.lower(): name for name in TACTIC_STAGES}
+
 # Standard mapping of common techniques to primary tactics
 TECHNIQUE_MAP: Dict[str, Tuple[str, str]] = {
     "T1595": ("Reconnaissance", "Active Scanning"),
     "T1590": ("Reconnaissance", "Gather Victim Network Information"),
     "T1046": ("Discovery", "Network Service Discovery"),
     "T1082": ("Discovery", "System Information Discovery"),
+    "T1087": ("Discovery", "Account Discovery"),
+    "T1069": ("Discovery", "Permission Groups Discovery"),
+    "T1016": ("Discovery", "System Network Configuration Discovery"),
+    "T1018": ("Discovery", "Remote System Discovery"),
+    "T1033": ("Discovery", "System Owner/User Discovery"),
+    "T1057": ("Discovery", "Process Discovery"),
+    "T1007": ("Discovery", "System Service Discovery"),
+    "T1049": ("Discovery", "System Network Connections Discovery"),
     "T1190": ("Initial Access", "Exploit Public-Facing Application"),
     "T1566": ("Initial Access", "Phishing"),
     "T1078": ("Initial Access", "Valid Accounts"),
     "T1059": ("Execution", "Command and Scripting Interpreter"),
     "T1203": ("Execution", "Exploitation for Client Execution"),
+    "T1569": ("Execution", "System Services"),
     "T1053": ("Persistence", "Scheduled Task/Job"),
     "T1136": ("Persistence", "Create Account"),
+    "T1098": ("Persistence", "Account Manipulation"),
     "T1548": ("Privilege Escalation", "Abuse Elevation Control Mechanism"),
     "T1068": ("Privilege Escalation", "Exploitation for Privilege Escalation"),
+    "T1574": ("Privilege Escalation", "Hijack Execution Flow"),
     "T1070": ("Defense Evasion", "Indicator Removal"),
     "T1562": ("Defense Evasion", "Impair Defenses"),
     "T1014": ("Defense Evasion", "Rootkit"),
+    "T1564": ("Defense Evasion", "Hide Artifacts"),
+    "T1027": ("Defense Evasion", "Obfuscated Files or Information"),
     "T1110": ("Credential Access", "Brute Force"),
     "T1003": ("Credential Access", "OS Credential Dumping"),
+    "T1552": ("Credential Access", "Unsecured Credentials"),
+    "T1555": ("Credential Access", "Credentials from Password Stores"),
+    "T1558": ("Credential Access", "Steal or Forge Kerberos Tickets"),
+    "T1040": ("Credential Access", "Network Sniffing"),
     "T1021": ("Lateral Movement", "Remote Services"),
     "T1005": ("Collection", "Data from Local System"),
+    "T1560": ("Collection", "Archive Collected Data"),
     "T1071": ("Command and Control", "Application Layer Protocol"),
+    "T1105": ("Command and Control", "Ingress Tool Transfer"),
+    "T1090": ("Command and Control", "Proxy"),
+    "T1572": ("Command and Control", "Protocol Tunneling"),
     "T1048": ("Exfiltration", "Exfiltration Over Alternative Protocol"),
+    "T1041": ("Exfiltration", "Exfiltration Over C2 Channel"),
     "T1485": ("Impact", "Data Destruction"),
     "T1486": ("Impact", "Data Encrypted for Impact"),
 }
@@ -124,11 +148,11 @@ class ATTACKMapper:
         # 2. Evaluate explicit tactic names from Wazuh alerts (rule.mitre.tactic)
         if not candidates and tactic_names:
             for tac in tactic_names:
-                tac_clean = tac.strip().title()
-                if tac_clean in self.tactic_stages:
-                    stage = self.tactic_stages[tac_clean]
+                tac_canonical = TACTIC_LOOKUP.get(tac.strip().lower())
+                if tac_canonical:
+                    stage = self.tactic_stages[tac_canonical]
                     tech_id = f"rule:{rule_id}" if rule_id else "UNKNOWN"
-                    candidates.append((tech_id, tac_clean, stage, False))
+                    candidates.append((tech_id, tac_canonical, stage, False))
 
         # 3. Heuristic inference fallback if no known technique or tactic matched
         if not candidates:

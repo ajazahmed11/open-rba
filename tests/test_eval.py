@@ -9,7 +9,15 @@ import sys
 from pathlib import Path
 
 from eval.synthetic import generate_synthetic_dataset
-from eval.metrics import precision_at_k, recall_at_k, first_true_rank, bootstrap_ci, spearman_rank_correlation
+from eval.metrics import (
+    precision_at_k,
+    recall_at_k,
+    first_true_rank,
+    ndcg_at_k,
+    mean_reciprocal_rank,
+    bootstrap_ci,
+    spearman_rank_correlation,
+)
 from eval.run import run_evaluation, write_outputs
 
 
@@ -36,6 +44,10 @@ def test_metrics_and_bootstrap_ci():
     mean, lo, hi = bootstrap_ci([0.2, 0.4, 0.6, 0.8], n_resamples=200, seed=42)
     assert lo <= mean <= hi
     assert abs(spearman_rank_correlation(["a", "b", "c"], ["a", "b", "c"]) - 1.0) < 1e-9
+    assert 0.0 < ndcg_at_k([True, False, True, False, False], 5) < 1.0
+    assert abs(ndcg_at_k([True, True, False], 2) - 1.0) < 1e-9
+    assert mean_reciprocal_rank([False, True, False]) == 0.5
+    assert mean_reciprocal_rank([False, False]) == 0.0
 
 
 def test_evaluation_harness_end_to_end_cli(tmp_path):
@@ -79,3 +91,37 @@ def test_evaluation_harness_end_to_end_cli(tmp_path):
     assert "open_rba:v1" in systems
     assert "ablation:v1:drop_severity" in systems
     assert "perturb:v1:severity_+20pct" in systems
+
+
+def test_evaluation_v2_target_aware_mode_and_expanded_ablations(tmp_path):
+    """v2 runs under target_aware mode (reducing multi-IP incidents) and emits expanded ablations/metrics."""
+    alerts, labels, cti = generate_synthetic_dataset(num_queues=6, seed=42)
+    weights_path = str(Path(__file__).parent.parent / "config" / "weights.yaml")
+    report = run_evaluation(
+        alerts=alerts,
+        labels=labels,
+        mock_cti=cti,
+        weights_path=weights_path,
+        versions=["v1", "v2"],
+        seed=42,
+        n_bootstrap=100,
+    )
+    by_sys = {r["system"]: r for r in report["main"] + report["ablations"]}
+    assert by_sys["open_rba:v1"]["correlation_mode"] == "source_ip"
+    assert by_sys["open_rba:v2"]["correlation_mode"] == "target_aware"
+    assert by_sys["open_rba:v2"]["avg_incidents"] < by_sys["open_rba:v1"]["avg_incidents"]
+    assert by_sys["open_rba:v2"]["reduction_ratio"] > by_sys["open_rba:v1"]["reduction_ratio"]
+    for key in (
+        "ablation:v2:drop_rarity",
+        "ablation:v2:drop_outcome",
+        "ablation:v2:drop_priv_user",
+        "ablation:v2:drop_sequences",
+        "ablation:v2:correlation_source_ip",
+    ):
+        assert key in by_sys
+    md_path, csv_path = write_outputs(report, str(tmp_path / "out_v2"))
+    assert "nDCG@10" in md_path.read_text(encoding="utf-8")
+    with open(csv_path, "r", encoding="utf-8") as f:
+        header = f.readline()
+    for col in ("correlation_mode", "reduction_ratio", "avg_runtime_ms", "peak_rss_mb", "ndcg10", "mrr"):
+        assert col in header

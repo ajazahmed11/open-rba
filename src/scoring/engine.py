@@ -13,6 +13,7 @@ Supports two explicit scoring versions via config (`scoring.version`):
 import re
 import math
 import yaml
+import logging
 from pathlib import Path
 from collections import Counter
 from typing import Dict, List, Optional, Any, Tuple
@@ -21,6 +22,13 @@ from dataclasses import dataclass
 from src.correlation.engine import CorrelatedIncident, parse_timestamp
 from src.enrichment.client import CTIReport, ThreatIntelClient
 from src.attck.mapper import ATTACKProfile, ATTACKMapper
+
+logger = logging.getLogger(__name__)
+
+SENSITIVE_FIM_PATH_RE = re.compile(
+    r'(/etc/(passwd|shadow|group|gshadow|sudoers|sudoers\.d/|ssh/sshd_config|crontab|cron\.|systemd/|ld\.so\.preload|pam\.d/)|/root/\.ssh/|/var/www/|/usr/(local/)?s?bin/)',
+    re.IGNORECASE,
+)
 
 
 @dataclass
@@ -162,6 +170,17 @@ class RiskScoringEngine:
         self.v2_entity_scale_k = float(v2_cfg.get("entity_scale_k", 2.5))
         self.v2_entity_lambda_days = float(v2_cfg.get("entity_lambda_days", 0.10))
         self.v2_entity_window_days = float(v2_cfg.get("entity_window_days", 30))
+        self.v2_entity_repeat_decay = float(v2_cfg.get("entity_repeat_decay", 0.45))
+        self.v2_entity_repeat_cap = max(1, int(v2_cfg.get("entity_repeat_cap", 3)))
+        self.v2_entity_tactic_decay = float(v2_cfg.get("entity_tactic_decay", 0.55))
+        self.v2_max_cti_ips_per_cluster = max(1, int(v2_cfg.get("max_cti_ips_per_cluster", 25)))
+        self.v2_fim_pkg_window_seconds = float(v2_cfg.get("fim_pkg_window_seconds", 120))
+
+        # Ablation toggles for v2 evaluation
+        self.v2_use_rarity: bool = True
+        self.v2_use_outcome: bool = True
+        self.v2_use_priv_user: bool = True
+        self.v2_use_sequences: bool = True
 
         self.sequence_rules = self.config.get("sequences", DEFAULT_SEQUENCES)
 
@@ -245,24 +264,41 @@ class RiskScoringEngine:
         incident: CorrelatedIncident,
         attack: ATTACKProfile,
         has_prior_failures: bool = False,
+        has_corroborated_pkg_update: bool = False,
     ) -> Tuple[str, float]:
         """Distinguishes failed attempts/routine noise from confirmed compromises."""
         desc = (incident.representative_description or "").lower()
         rep_rule = str(getattr(incident, "representative_rule_id", "") or "")
         tech = (attack.primary_technique or "").upper()
+        fim_paths = getattr(incident, "fim_paths", None) or []
 
-        # Routine maintenance / benign scans
-        if re.search(r'\b(0\s+findings|no\s+malware|scan\s+completed\s+with\s+0|dpkg\s+package|cron|400\s+error|404)\b', desc) or rep_rule in ("2902", "550", "5501", "31101"):
-            return "routine_benign", 0.55
+        # Sensitive FIM paths override any generic rule 550 / benign wording
+        if any(SENSITIVE_FIM_PATH_RE.search(str(p)) for p in fim_paths):
+            return "confirmed_compromise", self.v2_outcome_success_boost
 
         # Confirmed post-exploitation / high-impact compromise
-        if tech in ("T1548", "T1068", "T1014", "T1059", "T1003", "T1190", "T1486", "T1485", "T1048"):
+        if tech in ("T1548", "T1068", "T1014", "T1059", "T1003", "T1190", "T1486", "T1485", "T1048", "T1041"):
             return "confirmed_compromise", self.v2_outcome_success_boost
-        if re.search(r'\b(sudoers|rootkit|trojan|backdoor|web\s+shell|command\s+execution|sql\s*injection|sqli|directory\s+traversal|privilege\s+escalation|gained\s+root)\b', desc):
+        if re.search(r'\b(sudoers|rootkit|trojan|backdoor|web\s+shell|command\s+execution|sql\s*injection|sqli|directory\s+traversal|privilege\s+escalation|gained\s+root|union\s+select|/etc/shadow|/etc/passwd)\b', desc):
             return "confirmed_compromise", self.v2_outcome_success_boost
 
+        # Corroborated routine maintenance / clean scans (rule 550 is only dampened when
+        # paired with a nearby package update and no sensitive path modification)
+        if re.search(r'\b(0\s+findings|no\s+malware|scan\s+completed\s+with\s+0)\b', desc):
+            return "routine_benign", 0.55
+        if rep_rule in ("2902", "2903") or re.search(r'\b(dpkg|rpm|apt)\s+package\s+installed\b', desc):
+            return "routine_benign", 0.55
+        if rep_rule == "5501" and re.search(r'\b(cron|systemd)\b.*\bsession\s+(opened|closed)\b|\bsession\s+(opened|closed)\b.*\b(cron|systemd)\b', desc):
+            return "routine_benign", 0.55
+        if rep_rule == "550" or "integrity checksum changed" in desc:
+            if has_corroborated_pkg_update:
+                return "routine_benign", 0.55
+            return "neutral", 1.0
+        if rep_rule == "31101" and not re.search(r'(union\s+select|\.\./|%2e%2e|<script|cmd=|/etc/passwd)', desc):
+            return "routine_benign", 0.55
+
         # Auth success: suspicious if preceded by failures, high severity, or external IP with elevated level
-        if rep_rule == "5715" or re.search(r'\b(authentication\s+success|accepted\s+password)\b', desc):
+        if rep_rule == "5715" or re.search(r'\b(authentication\s+success|accepted\s+password|accepted\s+publickey)\b', desc):
             if has_prior_failures or incident.max_severity >= 6:
                 return "auth_success_after_failure", self.v2_outcome_success_boost
             return "routine_auth", 0.65
@@ -363,29 +399,43 @@ class RiskScoringEngine:
         attack: ATTACKProfile,
         rarity_score: float = 0.5,
         has_prior_failures: bool = False,
+        has_corroborated_pkg_update: bool = False,
     ) -> ScoredIncident:
         """Confidence x Impact formulation with rarity, outcome, and capped upward CTI boost."""
         s_norm = max(0.0, min(1.0, incident.max_severity / 15.0))
         kc_norm = max(0.1, min(1.0, attack.normalized_depth))
         cti_norm = max(0.0, min(1.0, cti.decayed_score))
 
-        outcome_label, outcome_factor = self._evaluate_outcome_v2(incident, attack, has_prior_failures=has_prior_failures)
+        if self.v2_use_outcome:
+            outcome_label, outcome_factor = self._evaluate_outcome_v2(
+                incident,
+                attack,
+                has_prior_failures=has_prior_failures,
+                has_corroborated_pkg_update=has_corroborated_pkg_update,
+            )
+        else:
+            outcome_label, outcome_factor = "disabled", 1.0
 
-        # Upward-only CTI confidence boost: clean external IPs (score=0) receive 0 boost, never a penalty
+        # In v2 only (leaving v1 TACTIC_STAGES untouched for fair baseline comparison),
+        # keep failed-only brute-force attempts (T1110) below active exploit stage depth (T1190=0.40).
+        if (attack.primary_technique or "").upper() == "T1110" and outcome_label == "failed_attempt":
+            kc_norm = min(kc_norm, 0.30)
+
+        # Upward-only CTI confidence boost: clean/allowlisted/future external IPs receive 0 boost
         has_applicable_cti = (
             not cti.is_private
             and incident.src_ip is not None
-            and cti.source not in ("local", "unknown", "error")
+            and cti.source not in ("local", "unknown", "error", "allowlist", "future_report")
         )
         # Allow evaluation drop-factor ablations (w_cti == 0 -> no CTI boost)
         cti_weight_active = self.v2_cti_boost_weight if self.w_cti > 0 else 0.0
         cti_boost = cti_weight_active * cti_norm if has_applicable_cti else 0.0
 
-        # Respect config weights proportionally while enforcing v2 Confidence semantics
-        w_sum = (self.w_sev + self.w_kc + self.v2_rarity_weight) or 1.0
+        eff_rarity_w = self.v2_rarity_weight if self.v2_use_rarity else 0.0
+        w_sum = (self.w_sev + self.w_kc + eff_rarity_w) or 1.0
         w_s = self.w_sev / w_sum
         w_k = self.w_kc / w_sum
-        w_r = self.v2_rarity_weight / w_sum
+        w_r = eff_rarity_w / w_sum
 
         conf_core = (w_s * s_norm) + (w_k * kc_norm) + (w_r * rarity_score)
         confidence = max(0.0, min(1.0, (conf_core * outcome_factor) + cti_boost))
@@ -396,7 +446,11 @@ class RiskScoringEngine:
         impact_base = max(0.1, min(1.0, asset_mult / max_tier_mult))
 
         users_lower = {str(u).lower() for u in getattr(incident, "users", []) if u}
-        is_priv_user = bool(users_lower & PRIVILEGED_USERS) and outcome_label != "routine_benign"
+        is_priv_user = (
+            self.v2_use_priv_user
+            and bool(users_lower & PRIVILEGED_USERS)
+            and outcome_label != "routine_benign"
+        )
         priv_boost = self.v2_privileged_user_boost if is_priv_user else 0.0
         impact = max(0.0, min(1.0, impact_base + priv_boost))
 
@@ -453,6 +507,7 @@ class RiskScoringEngine:
         attack: ATTACKProfile,
         rarity_score: float = 0.5,
         has_prior_failures: bool = False,
+        has_corroborated_pkg_update: bool = False,
     ) -> ScoredIncident:
         """Scores a single incident using the active scoring version (v1 or v2)."""
         if self.scoring_version == "v2":
@@ -460,16 +515,24 @@ class RiskScoringEngine:
                 incident, cti, attack,
                 rarity_score=rarity_score,
                 has_prior_failures=has_prior_failures,
+                has_corroborated_pkg_update=has_corroborated_pkg_update,
             )
         return self._score_incident_v1(incident, cti, attack)
 
     def _lookup_best_cti(self, inc: CorrelatedIncident, cti_client: ThreatIntelClient) -> CTIReport:
-        """Looks up CTI across source IPs in a cluster, selecting the highest decayed risk."""
-        ips = getattr(inc, "src_ips", None) or ([inc.src_ip] if inc.src_ip else [])
+        """Looks up CTI across unique source IPs in a cluster, selecting the highest decayed risk."""
+        raw_ips = getattr(inc, "src_ips", None) or ([inc.src_ip] if inc.src_ip else [])
+        ips = list(dict.fromkeys(ip for ip in raw_ips if ip))
         if not ips:
             return cti_client.lookup_ip(None, alert_timestamp=inc.last_seen)
+        if len(ips) > self.v2_max_cti_ips_per_cluster:
+            logger.warning(
+                f"Cluster {inc.group_key} has {len(ips)} unique IPs; "
+                f"checking first {self.v2_max_cti_ips_per_cluster} per max_cti_ips_per_cluster"
+            )
+            ips = ips[: self.v2_max_cti_ips_per_cluster]
         best: Optional[CTIReport] = None
-        for ip in ips[:5]:
+        for ip in ips:
             rep = cti_client.lookup_ip(ip, alert_timestamp=inc.last_seen)
             if best is None or rep.decayed_score > best.decayed_score:
                 best = rep
@@ -484,17 +547,31 @@ class RiskScoringEngine:
         """Scores and ranks a list of correlated incidents in descending order."""
         rarity_map = self._compute_rarity_map_v2(incidents) if self.scoring_version == "v2" else {}
 
-        # Detect preceding credential failures on each (host, src_ip) for auth_success escalation in v2
-        failure_times: Dict[Tuple[str, Optional[str]], List[float]] = {}
+        # Track prior credential failures across ALL src_ips (not just src_ips[0])
+        # and host-level sprays, plus package-install timestamps for corroborated FIM 550 checks.
+        failure_times_ip: Dict[Tuple[str, str], List[float]] = {}
+        failure_times_host_spray: Dict[str, List[float]] = {}
+        pkg_update_times: Dict[str, List[float]] = {}
+
         if self.scoring_version == "v2":
             for inc in incidents:
                 desc = (inc.representative_description or "").lower()
-                if inc.technique_family == "T1110" or "failed" in desc or "non-existent user" in desc:
-                    try:
-                        t_epoch = parse_timestamp(inc.last_seen).timestamp()
-                        failure_times.setdefault((inc.agent_name, inc.src_ip), []).append(t_epoch)
-                    except Exception:
-                        pass
+                rep_rule = str(getattr(inc, "representative_rule_id", "") or "")
+                try:
+                    t_last = parse_timestamp(inc.last_seen).timestamp()
+                except Exception:
+                    continue
+
+                if inc.technique_family == "T1110" or "failed" in desc or "non-existent user" in desc or rep_rule in ("5710", "5712"):
+                    ips = getattr(inc, "src_ips", None) or ([inc.src_ip] if inc.src_ip else [])
+                    for ip in ips:
+                        if ip:
+                            failure_times_ip.setdefault((inc.agent_name, ip), []).append(t_last)
+                    if len(ips) >= 3 or inc.alert_count >= 5:
+                        failure_times_host_spray.setdefault(inc.agent_name, []).append(t_last)
+
+                if rep_rule in ("2902", "2903") or re.search(r'\b(dpkg|rpm|apt)\s+package\s+installed\b', desc):
+                    pkg_update_times.setdefault(inc.agent_name, []).append(t_last)
 
         scored = []
         for inc in incidents:
@@ -507,18 +584,33 @@ class RiskScoringEngine:
                 tactic_names=getattr(inc, "mitre_tactic_names", None)
             )
             has_prior = False
+            has_pkg = False
             if self.scoring_version == "v2":
                 try:
                     t_inc = parse_timestamp(inc.first_seen).timestamp()
-                    prior_list = failure_times.get((inc.agent_name, inc.src_ip), [])
-                    has_prior = any(0 <= (t_inc - t_fail) <= 900 for t_fail in prior_list)
+                    ips = getattr(inc, "src_ips", None) or ([inc.src_ip] if inc.src_ip else [])
+                    for ip in ips:
+                        if ip and any(0 <= (t_inc - t_fail) <= 900 for t_fail in failure_times_ip.get((inc.agent_name, ip), [])):
+                            has_prior = True
+                            break
+                    if not has_prior:
+                        has_prior = any(
+                            0 <= (t_inc - t_fail) <= 900
+                            for t_fail in failure_times_host_spray.get(inc.agent_name, [])
+                        )
+                    has_pkg = any(
+                        abs(t_inc - t_pkg) <= self.v2_fim_pkg_window_seconds
+                        for t_pkg in pkg_update_times.get(inc.agent_name, [])
+                    )
                 except Exception:
                     has_prior = False
+                    has_pkg = False
 
             scored.append(self.score_incident(
                 inc, cti, attack,
                 rarity_score=rarity_map.get(id(inc), 0.5),
                 has_prior_failures=has_prior,
+                has_corroborated_pkg_update=has_pkg,
             ))
 
         scored.sort(key=lambda x: x.incident_risk, reverse=True)
@@ -584,7 +676,8 @@ class RiskScoringEngine:
             raw_incident_risk_sum = round(sum(inc.incident_risk for inc in sorted_incidents), 3)
 
             if self.scoring_version == "v2":
-                # v2: Time-decayed rolling window + timed ordered chains + bounded [0, 100) normalization
+                # v2: Rolling time window + convergent per-(tactic, rule) capped geometric decay
+                #     + time-bounded ordered sequence rules strictly inside window + [0, 100) saturation
                 ref_dt = None
                 for inc in sorted_incidents:
                     try:
@@ -594,7 +687,8 @@ class RiskScoringEngine:
                     except Exception:
                         pass
 
-                decayed_risks: List[float] = []
+                in_window_incidents: List[ScoredIncident] = []
+                bucket_risks: Dict[Tuple[str, str], List[float]] = {}
                 for inc in sorted_incidents:
                     age_days = 0.0
                     if ref_dt is not None:
@@ -604,20 +698,44 @@ class RiskScoringEngine:
                         except Exception:
                             age_days = 0.0
                     if age_days <= self.v2_entity_window_days:
-                        decayed_risks.append(inc.incident_risk * math.exp(-self.v2_entity_lambda_days * age_days))
+                        in_window_incidents.append(inc)
+                        decayed_val = inc.incident_risk * math.exp(-self.v2_entity_lambda_days * age_days)
+                        rep_rule = getattr(inc.incident, "representative_rule_id", "") or (
+                            inc.incident.rule_ids[0] if inc.incident.rule_ids else "0"
+                        )
+                        b_key = (inc.attack.primary_tactic, str(rep_rule))
+                        bucket_risks.setdefault(b_key, []).append(decayed_val)
 
-                decayed_risks.sort(reverse=True)
-                if decayed_risks:
-                    effective_risk = decayed_risks[0]
-                    for i, r_val in enumerate(decayed_risks[1:], 1):
-                        effective_risk += r_val / (1.0 + math.log(1.0 + i))
+                # Step 1: Per-(tactic, rule) capped geometric decay prevents repeated floods
+                bucket_scores: List[float] = []
+                for vals in bucket_risks.values():
+                    vals.sort(reverse=True)
+                    capped = vals[: self.v2_entity_repeat_cap]
+                    b_score = sum(v * (self.v2_entity_repeat_decay ** idx) for idx, v in enumerate(capped))
+                    bucket_scores.append(b_score)
+
+                # Step 2: Convergent geometric decay across distinct (tactic, rule) buckets
+                bucket_scores.sort(reverse=True)
+                effective_risk = sum(
+                    b_val * (self.v2_entity_tactic_decay ** idx)
+                    for idx, b_val in enumerate(bucket_scores)
+                )
+
+                # Only evaluate sequence rules across in-window incidents
+                if self.v2_use_sequences:
+                    depth_bonus, _ = self._evaluate_sequence_rules_v2(in_window_incidents)
                 else:
-                    effective_risk = 0.0
+                    depth_bonus = 1.0
 
-                depth_bonus, _ = self._evaluate_sequence_rules_v2(sorted_incidents)
                 scaled_r = effective_risk * depth_bonus
                 k = max(0.1, self.v2_entity_scale_k)
                 total_entity_risk = round(100.0 * (1.0 - math.exp(-scaled_r / k)), 2)
+                if total_entity_risk >= 100.0:
+                    total_entity_risk = 99.99
+
+                all_tactics = {inc.attack.primary_tactic for inc in in_window_incidents}
+                incident_count = len(in_window_incidents)
+                entity_incidents = in_window_incidents
             else:
                 # v1 baseline rollup
                 tactic_count = len(all_tactics)
@@ -636,16 +754,18 @@ class RiskScoringEngine:
                     effective_risk = 0.0
 
                 total_entity_risk = round(effective_risk * depth_bonus, 3)
+                incident_count = len(host_incidents)
+                entity_incidents = sorted_incidents
 
             entities.append(EntityIncident(
                 agent_name=host,
                 asset_tier=tier,
                 asset_multiplier=mult,
-                incident_count=len(host_incidents),
+                incident_count=incident_count,
                 distinct_tactics=sorted(list(all_tactics)),
                 tactics_depth_bonus=depth_bonus,
                 total_entity_risk=total_entity_risk,
-                incidents=sorted_incidents,
+                incidents=entity_incidents,
                 raw_incident_risk_sum=raw_incident_risk_sum,
             ))
 
