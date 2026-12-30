@@ -20,7 +20,7 @@ import urllib.parse
 import urllib.error
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional, Dict, Any, Tuple
+from typing import Optional, Dict, Any, Tuple, List
 from dataclasses import dataclass
 
 logger = logging.getLogger(__name__)
@@ -163,7 +163,8 @@ class ThreatIntelClient:
         lambda_factor: float = 0.05,
         max_age_days: int = 90,
         cache_ttl_days: int = 7,
-        mock_data: Optional[Dict[str, Dict[str, Any]]] = None
+        mock_data: Optional[Dict[str, Dict[str, Any]]] = None,
+        allowlist: Optional[List[str]] = None
     ):
         self.api_key = api_key or os.getenv("ABUSEIPDB_API_KEY")
         self.cache = CTICache(db_path)
@@ -171,8 +172,26 @@ class ThreatIntelClient:
         self.max_age_days = max_age_days
         self.cache_ttl_days = cache_ttl_days
         self.mock_data = mock_data or {}
+        self._allowlist_nets = []
+        for entry in allowlist or []:
+            if not entry:
+                continue
+            try:
+                self._allowlist_nets.append(ipaddress.ip_network(str(entry).strip(), strict=False))
+            except ValueError:
+                logger.warning(f"Ignoring invalid CTI allowlist entry: {entry!r}")
         self._session_cache: Dict[Tuple[str, Optional[str]], CTIReport] = {}
         self._rate_limited: bool = False
+
+    def is_allowlisted(self, ip_str: Optional[str]) -> bool:
+        """Returns True if the IP matches a configured allowlist IP or CIDR."""
+        if not ip_str or not self._allowlist_nets:
+            return False
+        try:
+            ip = ipaddress.ip_address(ip_str.strip())
+            return any(ip in net for net in self._allowlist_nets)
+        except ValueError:
+            return False
 
     def lookup_ip(self, ip: Optional[str], alert_timestamp: Optional[str] = None) -> CTIReport:
         """
@@ -199,24 +218,60 @@ class ThreatIntelClient:
         self._session_cache[session_key] = report
         return report
 
-    def _lookup_ip_uncached(self, ip_clean: str, alert_timestamp: Optional[str]) -> CTIReport:
-        # Check mock database first (for reproducible testing / offline research)
-        if ip_clean in self.mock_data:
-            mock_entry = self.mock_data[ip_clean]
-            raw_score = float(mock_entry.get("score", 0.0))
-            norm_score = max(0.0, min(1.0, raw_score / 100.0))
-            last_reported = mock_entry.get("last_reported_at", "2026-10-01T00:00:00Z")
-            age_days = self._compute_age_days(last_reported, alert_timestamp)
-            decayed = calculate_temporal_decay(norm_score, age_days, self.lambda_factor, self.max_age_days)
+    def _build_report(
+        self,
+        ip_clean: str,
+        raw_score: float,
+        last_reported_at: str,
+        alert_timestamp: Optional[str],
+        source: str,
+    ) -> CTIReport:
+        """Computes decayed CTIReport while guarding against historical replay look-ahead bias."""
+        norm_score = max(0.0, min(1.0, raw_score / 100.0))
+        age_days = self._compute_age_days(last_reported_at, alert_timestamp)
+        # If the report timestamp is strictly after the alert (>5 min beyond clock skew),
+        # refuse to leak future threat reputation onto historical alerts.
+        if age_days < -0.0035:
             return CTIReport(
                 ip=ip_clean,
                 raw_score=raw_score,
                 normalized_score=norm_score,
-                decayed_score=decayed,
+                decayed_score=0.0,
                 indicator_age_days=age_days,
                 is_private=False,
-                source="mock"
+                source="future_report"
             )
+        clamped_age = max(0.0, age_days)
+        decayed = calculate_temporal_decay(norm_score, clamped_age, self.lambda_factor, self.max_age_days)
+        return CTIReport(
+            ip=ip_clean,
+            raw_score=raw_score,
+            normalized_score=norm_score,
+            decayed_score=decayed,
+            indicator_age_days=clamped_age,
+            is_private=False,
+            source=source
+        )
+
+    def _lookup_ip_uncached(self, ip_clean: str, alert_timestamp: Optional[str]) -> CTIReport:
+        # Check explicit allowlist before external reputation lookups
+        if self.is_allowlisted(ip_clean):
+            return CTIReport(
+                ip=ip_clean,
+                raw_score=0.0,
+                normalized_score=0.0,
+                decayed_score=0.0,
+                indicator_age_days=0.0,
+                is_private=False,
+                source="allowlist"
+            )
+
+        # Check mock database first (for reproducible testing / offline research)
+        if ip_clean in self.mock_data:
+            mock_entry = self.mock_data[ip_clean]
+            raw_score = float(mock_entry.get("score", 0.0))
+            last_reported = mock_entry.get("last_reported_at", "2026-10-01T00:00:00Z")
+            return self._build_report(ip_clean, raw_score, last_reported, alert_timestamp, "mock")
 
         # Check local SQLite cache with TTL expiration
         cached = self.cache.get(ip_clean)
@@ -235,18 +290,8 @@ class ThreatIntelClient:
                     is_valid = True
 
             if is_valid:
-                norm_score = cached["normalized_score"]
-                raw_score = cached["raw_score"]
-                age_days = self._compute_age_days(cached["last_reported_at"], alert_timestamp)
-                decayed = calculate_temporal_decay(norm_score, age_days, self.lambda_factor, self.max_age_days)
-                return CTIReport(
-                    ip=ip_clean,
-                    raw_score=raw_score,
-                    normalized_score=norm_score,
-                    decayed_score=decayed,
-                    indicator_age_days=age_days,
-                    is_private=False,
-                    source="cache"
+                return self._build_report(
+                    ip_clean, cached["raw_score"], cached["last_reported_at"], alert_timestamp, "cache"
                 )
 
         # Live API query if API key is present and not circuit-broken by HTTP 429
@@ -259,32 +304,12 @@ class ThreatIntelClient:
                 norm_score = max(0.0, min(1.0, raw_score / 100.0))
                 last_reported = api_res.get("lastReportedAt") or datetime.now(timezone.utc).isoformat()
                 self.cache.put(ip_clean, raw_score, norm_score, last_reported, "abuseipdb", json.dumps(api_res))
-                age_days = self._compute_age_days(last_reported, alert_timestamp)
-                decayed = calculate_temporal_decay(norm_score, age_days, self.lambda_factor, self.max_age_days)
-                return CTIReport(
-                    ip=ip_clean,
-                    raw_score=raw_score,
-                    normalized_score=norm_score,
-                    decayed_score=decayed,
-                    indicator_age_days=age_days,
-                    is_private=False,
-                    source="abuseipdb"
-                )
+                return self._build_report(ip_clean, raw_score, last_reported, alert_timestamp, "abuseipdb")
             elif query_status in ("rate_limited", "error"):
                 # If cached entry exists (even expired), serve stale entry on live failure
                 if cached:
-                    norm_score = cached["normalized_score"]
-                    raw_score = cached["raw_score"]
-                    age_days = self._compute_age_days(cached["last_reported_at"], alert_timestamp)
-                    decayed = calculate_temporal_decay(norm_score, age_days, self.lambda_factor, self.max_age_days)
-                    return CTIReport(
-                        ip=ip_clean,
-                        raw_score=raw_score,
-                        normalized_score=norm_score,
-                        decayed_score=decayed,
-                        indicator_age_days=age_days,
-                        is_private=False,
-                        source="cache-stale"
+                    return self._build_report(
+                        ip_clean, cached["raw_score"], cached["last_reported_at"], alert_timestamp, "cache-stale"
                     )
                 # Differentiate lookup failure from a clean IP so weight renormalization applies
                 return CTIReport(
@@ -299,18 +324,8 @@ class ThreatIntelClient:
 
         # If API is not configured or rate-limited, but an expired cache record exists, serve it as stale
         if cached:
-            norm_score = cached["normalized_score"]
-            raw_score = cached["raw_score"]
-            age_days = self._compute_age_days(cached["last_reported_at"], alert_timestamp)
-            decayed = calculate_temporal_decay(norm_score, age_days, self.lambda_factor, self.max_age_days)
-            return CTIReport(
-                ip=ip_clean,
-                raw_score=raw_score,
-                normalized_score=norm_score,
-                decayed_score=decayed,
-                indicator_age_days=age_days,
-                is_private=False,
-                source="cache-stale"
+            return self._build_report(
+                ip_clean, cached["raw_score"], cached["last_reported_at"], alert_timestamp, "cache-stale"
             )
 
         # Graceful fallback when offline / no key / rate-limited
@@ -367,6 +382,6 @@ class ThreatIntelClient:
                 al_dt = al_dt.replace(tzinfo=timezone.utc)
 
             delta_sec = (al_dt - rep_dt).total_seconds()
-            return max(0.0, round(delta_sec / 86400.0, 2))
+            return round(delta_sec / 86400.0, 2)
         except Exception:
             return 0.0

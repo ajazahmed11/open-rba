@@ -138,3 +138,31 @@ class TestThreatIntelClient:
             assert r2.source == "error"
             # Circuit breaker stops further HTTP calls after HTTP 429
             assert mock_open.call_count == 1
+
+    def test_future_report_replay_guard(self, tmp_path):
+        """A report timestamped well after the alert must not leak freshness during replay."""
+        mock_data = {
+            "203.0.113.88": {
+                "score": 95.0,
+                "last_reported_at": "2026-12-20T00:00:00Z"
+            }
+        }
+        client = ThreatIntelClient(db_path=str(tmp_path / "cti_future.db"), mock_data=mock_data)
+        report = client.lookup_ip("203.0.113.88", alert_timestamp="2026-10-05T10:00:00Z")
+        assert report.source == "future_report"
+        assert report.decayed_score == 0.0
+        assert report.indicator_age_days < 0
+
+    def test_allowlist_skips_reputation_lookup(self, tmp_path):
+        """Allowlisted scanner/NAT IPs return source='allowlist' with zero CTI boost."""
+        mock_data = {
+            "198.51.100.77": {"score": 99.0, "last_reported_at": "2026-10-04T00:00:00Z"}
+        }
+        client = ThreatIntelClient(
+            db_path=str(tmp_path / "cti_allow.db"),
+            mock_data=mock_data,
+            allowlist=["198.51.100.64/26"],
+        )
+        report = client.lookup_ip("198.51.100.77", alert_timestamp="2026-10-05T10:00:00Z")
+        assert report.source == "allowlist"
+        assert report.decayed_score == 0.0
