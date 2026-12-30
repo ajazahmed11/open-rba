@@ -39,6 +39,7 @@ def _make_wazuh_alert(
     mitre_ids: Optional[List[str]] = None,
     mitre_tactics: Optional[List[str]] = None,
     full_log: Optional[str] = None,
+    syscheck: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     rule: Dict[str, Any] = {
         "id": rule_id,
@@ -70,6 +71,8 @@ def _make_wazuh_alert(
     }
     if full_log:
         alert["full_log"] = full_log
+    if syscheck:
+        alert["syscheck"] = syscheck
     return alert
 
 
@@ -141,7 +144,23 @@ def generate_queue(queue_idx: int, rng: random.Random, base_time: datetime) -> T
                 t_base + timedelta(seconds=rng.randint(2, 15)), "550", 7,
                 "Integrity checksum changed.",
                 host, process="syscheck",
-                full_log=f"Integrity checksum changed for: '/usr/lib/libssl.so.3' #{i}"
+                full_log=f"Integrity checksum changed for: '/usr/lib/libssl.so.3' #{i}",
+                syscheck={"path": "/usr/lib/libssl.so.3", "event": "modified"},
+            ),
+            "benign", None
+        )
+
+    # Hard negative: benign external ops SSH login from known corporate IP (no prior failures)
+    corp_ip = f"198.51.100.{rng.randint(60, 80)}"
+    mock_cti[corp_ip] = {"score": 0.0, "last_reported_at": _fmt_ts(q_start - timedelta(days=3))}
+    for i in range(rng.randint(2, 3)):
+        t_adm = q_start + timedelta(minutes=rng.randint(10, 170))
+        emit(
+            _make_wazuh_alert(
+                t_adm, "5715", 3, "sshd: authentication success.",
+                rng.choice(["web01", "db01"]), src_ip=corp_ip, user="ops",
+                mitre_ids=["T1078"], mitre_tactics=["Initial Access"],
+                full_log=f"Accepted publickey for ops from {corp_ip} admin_sess={i}"
             ),
             "benign", None
         )
@@ -179,6 +198,24 @@ def generate_queue(queue_idx: int, rng: random.Random, base_time: datetime) -> T
                 ),
                 "benign", None
             )
+
+    # Hard negative: external known-bad scanner failing against db01 (tests level_x_asset / brute-force damping)
+    db_scanner_ip = f"198.51.100.{rng.randint(200, 240)}"
+    mock_cti[db_scanner_ip] = {
+        "score": float(rng.randint(70, 95)),
+        "last_reported_at": _fmt_ts(q_start - timedelta(days=2)),
+    }
+    t_dbs = q_start + timedelta(minutes=rng.randint(5, 175))
+    emit(
+        _make_wazuh_alert(
+            t_dbs, "5712", 10,
+            "sshd: brute force trying to get access to the system.",
+            "db01", src_ip=db_scanner_ip, user="guest",
+            mitre_ids=["T1110.001"], mitre_tactics=["Credential Access"],
+            full_log=f"Multiple failed password attempts for guest from {db_scanner_ip}"
+        ),
+        "benign", None
+    )
 
     # Noisy recurring benign application warning on critical/high hosts (tests rarity / volume damping)
     noisy_ip = f"192.0.2.{rng.randint(10, 50)}"
@@ -269,7 +306,7 @@ def generate_queue(queue_idx: int, rng: random.Random, base_time: datetime) -> T
         "attack", f"{queue_id}_web_sqli"
     )
 
-    # Attack C: Distributed IP-rotating credential spray against db01 (8 different IPs, 1-2 alerts each)
+    # Attack C: Distributed IP-rotating credential spray against db01 (6 different IPs + secondary-IP login)
     t_c = q_start + timedelta(minutes=rng.randint(5, 175))
     spray_base = rng.randint(190, 230)
     for j in range(6):
@@ -288,8 +325,20 @@ def generate_queue(queue_idx: int, rng: random.Random, base_time: datetime) -> T
             ),
             "attack", f"{queue_id}_distributed_spray"
         )
+    # Secondary IP from the spray succeeds (tests multi-IP prior-failure escalation)
+    last_spray_ip = f"203.0.113.{spray_base + 5}"
+    emit(
+        _make_wazuh_alert(
+            t_c + timedelta(seconds=90), "5715", 4,
+            "sshd: authentication success.",
+            "db01", src_ip=last_spray_ip, user="postgres",
+            mitre_ids=["T1078"], mitre_tactics=["Initial Access"],
+            full_log=f"Accepted password for postgres from {last_spray_ip} after spray"
+        ),
+        "attack", f"{queue_id}_distributed_spray"
+    )
 
-    # Attack D (optional ~70% of queues): Rootkit / defense evasion or port scan -> exploit
+    # Attack D (optional ~75% of queues): Rootkit / defense evasion
     if rng.random() < 0.75:
         t_d = q_start + timedelta(minutes=rng.randint(5, 175))
         d_host = rng.choice(["db01", "app01"])
@@ -302,6 +351,34 @@ def generate_queue(queue_idx: int, rng: random.Random, base_time: datetime) -> T
             ),
             "attack", f"{queue_id}_rootkit"
         )
+
+    # Attack E (hard positive): Malicious rule 550 FIM change on /etc/ssh/sshd_config (same rule ID as benign apt FIM!)
+    t_e = q_start + timedelta(minutes=rng.randint(10, 170))
+    e_host = rng.choice(["web01", "db01"])
+    emit(
+        _make_wazuh_alert(
+            t_e, "550", 7,
+            "Integrity checksum changed.",
+            e_host, process="syscheck", user="root",
+            full_log="Integrity checksum changed for: '/etc/ssh/sshd_config'",
+            syscheck={"path": "/etc/ssh/sshd_config", "event": "modified"},
+        ),
+        "attack", f"{queue_id}_sensitive_fim"
+    )
+
+    # Attack F (hard positive): Malicious cron persistence mentioning 'cron' (tests regex precision)
+    t_f = q_start + timedelta(minutes=rng.randint(10, 170))
+    f_host = rng.choice(["web01", "db01"])
+    emit(
+        _make_wazuh_alert(
+            t_f, "100150", 8,
+            "Unauthorized cron job modification detected",
+            f_host, process="crontab", user="root",
+            mitre_ids=["T1053.003"], mitre_tactics=["Persistence"],
+            full_log="crontab -e added reverse shell entry for root"
+        ),
+        "attack", f"{queue_id}_cron_persist"
+    )
 
     # Sort alerts chronologically so queues simulate stream arrival
     paired = sorted(zip(alerts, labels), key=lambda pair: pair[0]["timestamp"])
